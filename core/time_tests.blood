@@ -1,0 +1,51 @@
+/// Tests for timestamps and durations.
+namespace cel
+
+test "civil dates survive a round trip across the whole range" {
+    let days = floor_div(MIN_TIMESTAMP, DAY)
+    let last = floor_div(MAX_TIMESTAMP, DAY)
+    assert civil_from_days(days) == Civil { year: 1, month: 1, day: 1 }
+    assert civil_from_days(last) == Civil { year: 9999, month: 12, day: 31 }
+    while days <= last {
+        let c = civil_from_days(days)
+        assert days_from_civil(c.year, c.month, c.day) == days
+        days += 97
+    }
+}
+
+priv fn duration_text(s: str) -> str {
+    try { show_duration(Duration.parse(s)?) } catch { e => "${e.kind}" }
+}
+
+test "duration text" {
+    assert duration_text("1h30m") == "5400s"
+    assert duration_text("0") == "0s"
+    assert duration_text("-1.5h") == "-5400s"
+    assert duration_text("1m1ms") == "60.001s"
+    assert duration_text("1h34us") == "3600.000034s"
+    assert duration_text("-23.4s") == "-23.4s"
+    assert duration_text("1.0000000019s") == "1.000000001s"
+    assert duration_text("9223372036854775807ns") == "9223372036.854775807s"
+    assert duration_text("99999999999999999999ns") == "Kind.Overflow"
+    for bad in ["", "-", "1", "h", ".s", "1x", "1 s", "1s ", "--1s", "1sé", "1µ"] {
+        assert duration_text(bad) == "Kind.InvalidArgument"
+    }
+}
+
+priv fn timestamp_text(s: str) -> str {
+    try { show_timestamp(Timestamp.parse(s)?) } catch { e => "${e.kind}" }
+}
+
+test "timestamp text" {
+    assert timestamp_text("2023-08-26T12:39:00-07:00") == "2023-08-26T19:39:00Z"
+    assert timestamp_text("1969-12-31T23:59:59.5Z") == "1969-12-31T23:59:59.5Z"
+    assert timestamp_text("2000-02-29T00:00:00Z") == "2000-02-29T00:00:00Z"
+    assert timestamp_text("0001-01-01T00:00:00+00:01") == "Kind.Overflow"
+    for bad in [
+        "", "2023", "2023-02-29T00:00:00Z", "2023-01-01", "2023-01-01T00:00:00", "2023-01-01T24:00:00Z",
+        "2023-01-01T00:00:60Z", "2023-01-01T00:00:00.Z", "2023-01-01T00:00:00Zjunk", "2023-01-01T00:00:00+1:00",
+        "2023-13-01T00:00:00Z", "２０２３-01-01T00:00:00Z",
+    ] {
+        assert timestamp_text(bad) == "Kind.InvalidArgument"
+    }
+}

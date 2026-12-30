@@ -1,0 +1,148 @@
+/// Functions that the application adds to the language.
+namespace cel
+
+/// The type of a parameter or a result. `Any` is every type.
+@derive(Copy, Eq, Show)
+pub enum ValueType {
+    Any, Null, Bool, Int, Uint, Double, String, Bytes, List, Map, Timestamp, Duration, Optional, Ip, Cidr, Type
+}
+
+/// How a function is called: `f(x, y)` or `x.f(y)`.
+@derive(Copy, Eq, Show)
+pub enum Style { Global, Method }
+
+/// A function of your own, for `Options.functions`.
+///
+/// `run` is a plain function without capabilities, so it can only compute from its arguments, and
+/// they always have the declared types. The library charges `cost`, the size of the arguments and
+/// the size of the result to the evaluation's budget. It can't interrupt `run`, so `cost` has to
+/// cover the work `run` does.
+///
+/// A failure of `run` is a failure of that part of the expression, and `||` can absorb it like any
+/// other. An error without a place gets the place of the call.
+pub struct Function {
+    /// A name such as `discount`, or a dotted one such as `shop.discount` for a global function.
+    pub name: str
+    pub style: Style = .Global
+    /// The type of each argument. The first one of a method is what stands before the dot.
+    pub parameters: Vec<ValueType>
+    pub result: ValueType
+    /// Charged for each call. Counts as at least 1.
+    pub cost: u64 = 1
+    pub run: fn([Value]) -> Result<Value, Error>
+    /// For the static checker: the same types as `parameters` and `result` in more detail.
+    pub signature: Option<Signature> = .None
+}
+
+/// An error for a function of your own to fail with. Keep values out of `detail` if it may be
+/// logged.
+pub fn Error.new(kind: Error.Kind, detail: str) -> Error { Error { kind, at: .None, detail: detail.clone() } }
+
+priv fn has_type(v: Value, wanted: ValueType) -> bool {
+    match wanted {
+        .Any => true
+        .Null => v is .Null
+        .Bool => v is .Bool(_)
+        .Int => v is .Int(_)
+        .Uint => v is .Uint(_)
+        .Double => v is .Double(_)
+        .String => v is .String(_)
+        .Bytes => v is .Bytes(_)
+        .List => v is .List(_)
+        .Map => v is .Map(_)
+        .Timestamp => v is .Timestamp(_)
+        .Duration => v is .Duration(_)
+        .Optional => v is .Optional(_)
+        .Ip => v is .Ip(_)
+        .Cidr => v is .Cidr(_)
+        .Type => v is .Type(_)
+    }
+}
+
+/// Refuses functions that can't be called or that would change what an expression means.
+priv fn check_functions(functions: [Function], libraries: [Library]) -> () fails { Error } {
+    for i in 0..functions.len() {
+        let f = functions[i]
+        let method = f.style is .Method
+        let first = f.name[0..run_end(f.name, 0) { b => b != '.' }]
+        if !is_path(f.name) || is_reserved(first) || (method && f.name.contains(".")) {
+            fail Error.new(.InvalidName, "'${f.name}' can't be the name of a function called this way")
+        }
+        let dots: u64 = 0
+        for word in f.name.split(".") {
+            if word == "in" || word == "true" || word == "false" || word == "null" {
+                fail Error.new(.InvalidName, "'$word' can't be part of a function name")
+            }
+            dots += 1
+        }
+        dots -= 1
+        if dots > MAX_FUNCTION_PATH {
+            fail Error.new(.InvalidName, "a function name has at most ${MAX_FUNCTION_PATH + 1} parts")
+        }
+        if method && f.parameters.len() == 0 {
+            fail Error.new(.InvalidArgument, "method '${f.name}' needs a parameter for what stands before the dot")
+        }
+        let last = f.name[(f.name.rfind(".") ?? 0)..f.name.len()]
+        if !method && dots > 0 && is_macro_name(last[1..last.len()], libraries) {
+            fail Error.new(.InvalidName, "'${f.name}' would always be read as a macro call")
+        }
+        if is_taken(f.name, f.style, libraries) {
+            fail Error.new(.InvalidName, "the language already has a function or macro '${f.name}'")
+        }
+        if f.signature is .Some(s) { check_signature(f, s)? }
+        for j in 0..i {
+            if functions[j].name == f.name && functions[j].style == f.style && functions[j].parameters == f.parameters {
+                fail Error.new(.InvalidName, "function '${f.name}' is defined twice for the same parameters")
+            }
+        }
+    }
+}
+
+priv fn is_taken(name: str, style: Style, libraries: [Library]) -> bool {
+    if find_library_function(libraries, name, style) is .Some(_) { return true }
+    match style {
+        .Global => function_named(name) is .Some(_) || name == "has" || (name == "cel.bind" && is_on(libraries, .Bindings))
+        .Method => method_named(name) is .Some(_) || is_macro_name(name, libraries)
+    }
+}
+
+/// The first function with this name and style. The others are found from it when it is called.
+priv fn find_custom(functions: [Function], name: str, style: Style) -> Option<Builtin> {
+    for i in 0..functions.len() {
+        if functions[i].style == style && functions[i].name == name { return .Some(.Custom(i)) }
+    }
+    .None
+}
+
+/// Calls the first function named like `functions[id]` that takes `args`.
+@inline(never)
+priv fn call_custom(functions: [Function], id: u64, args: [Value], mut left: u64, at: Position) -> Value fails { Error } {
+    let name = functions[id].name.clone()
+    for i in id..functions.len() {
+        let f = functions[i]
+        if f.name != name || f.style != functions[id].style || f.parameters.len() != args.len() { continue }
+        let fits = for k in 0..args.len() { if !has_type(args[k], f.parameters[k]) { break false } } else { true }
+        if !fits { continue }
+        try {
+            spend(mut left, std.num.max(f.cost, 1))?
+            for arg in args { spend(mut left, cost_of(arg, left, std.u64.MAX))? }
+        } catch { fault => fail placed(move fault, at) }
+        let run = f.run
+        let answer = run(args)
+        let result = match answer {
+            .Ok(v) => v
+            .Err(e) => {
+                try { spend(mut left, text_cost(e.detail.len()))? } catch { fault => fail placed(move fault, at) }
+                fail Error { kind: e.kind, at: .Some(e.at ?? at), detail: e.detail.clone() }
+            }
+        }
+        if !has_type(result, f.result) {
+            fail Error { kind: .NoSuchOverload, at: .Some(at), detail: "'$name' returned ${type_name(result)}, not its declared type" }
+        }
+        let size = cost_of(result, left, MAX_VALUE_DEPTH)
+        if size == TOO_DEEP { fail Error { kind: .ValueTooDeep, at: .Some(at), detail: "the result of '$name' nests too deeply" } }
+        try { spend(mut left, size)? } catch { fault => fail placed(move fault, at) }
+        return result.clone()
+    }
+    fail placed(no_overload(name, args), at)
+}

@@ -1,0 +1,315 @@
+/// Runtime values, with CEL's equality and ordering.
+namespace cel
+
+/// A CEL value.
+///
+/// The derived `==` compares structure: `.Int(1) != .Uint(1)`, and it is there for tests and for
+/// callers that know the type. `Value.equals` is CEL's `==`, where those two are equal.
+@derive(Eq, Show)
+pub enum Value {
+    Null
+    Bool(bool)
+    Int(i64)
+    Uint(u64)
+    Double(f64)
+    String(str)
+    Bytes(Vec<u8>)
+    List(Vec<Value>)
+    Map(MapValue)
+    Timestamp(Timestamp)
+    Duration(Duration)
+    /// A value that may be absent, from the `Optionals` library.
+    Optional(OptionalValue)
+    /// An IP address, from the `Network` library.
+    Ip(IpAddress)
+    /// A range of IP addresses, from the `Network` library.
+    Cidr(IpRange)
+    /// A type, such as the result of `type(1)`, by its CEL name.
+    Type(str)
+}
+
+/// One key and its value.
+@derive(Eq, Show)
+pub struct MapEntry {
+    pub key: Value
+    pub value: Value
+}
+
+/// A CEL map. Entries stay sorted by key (bools, then numbers, then strings), so lookup takes
+/// logarithmic time whatever the keys are and iteration order is always the same.
+@derive(Eq, Show)
+pub struct MapValue { priv entries: Vec<MapEntry> }
+
+/// Builds a map. Fails with `InvalidKey` for a key that isn't a bool, int, uint or string, and
+/// with `DuplicateKey` when two keys are equal, as `1` and `1u` are.
+pub fn MapValue.from_entries(move entries: Vec<MapEntry>) -> MapValue fails { Error } {
+    try { build_map(move entries)? } catch { f => fail unplaced(move f) }
+}
+
+priv fn build_map(move entries: Vec<MapEntry>) -> MapValue fails { Fault } {
+    for e in entries {
+        if !is_key(e.key) {
+            fail Fault { kind: .InvalidKey, detail: "unsupported map key type: ${type_name(e.key)}" }
+        }
+    }
+    let sorted = move entries
+    sorted.sort_by { (a: MapEntry, b: MapEntry) -> Ordering => compare_keys(a.key, b.key) }
+    for i in 1..sorted.len() {
+        if compare_keys(sorted[i - 1].key, sorted[i].key) is .Equal {
+            fail Fault { kind: .DuplicateKey, detail: "duplicate map key" }
+        }
+    }
+    MapValue { entries: sorted }
+}
+
+/// How many entries `m` has.
+pub fn MapValue.len(m: MapValue) -> u64 { m.entries.len() }
+
+/// Whether `m` has no entries.
+pub fn MapValue.is_empty(m: MapValue) -> bool { m.entries.len() == 0 }
+
+/// The entries in key order.
+pub fn MapValue.entries_view(m: MapValue) -> [MapEntry] { m.entries.view_of() }
+
+/// The value for `key`, with numbers matching across types.
+pub fn MapValue.get_view(m: MapValue, key: Value) -> Option<view Value> {
+    let at = find_key(m, key)
+    if at < m.entries.len() { .Some(m.entries[at].value) } else { .None }
+}
+
+/// Whether `m` has `key`, with numbers matching across types.
+pub fn MapValue.contains(m: MapValue, key: Value) -> bool { find_key(m, key) < m.entries.len() }
+
+/// The index of `key`, or the number of entries when it's absent.
+priv fn find_key(m: MapValue, key: Value) -> u64 {
+    let n = m.entries.len()
+    if key is .Double(d) {
+        // A double finds only the integer it equals exactly, so at most one key can match.
+        if d.trunc() != d { return n }
+        if d >= -TWO_63 && d < TWO_63 { return find_key(m, .Int(d.to_i64())) }
+        if d >= TWO_63 && d < TWO_64 { return find_key(m, .Uint(d.to_u64())) }
+        return n
+    }
+    if !is_key(key) { return n }
+    let lo: u64 = 0
+    let hi: u64 = n
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        match compare_keys(m.entries[mid].key, key) {
+            .Equal => return mid
+            .Less => { lo = mid + 1 }
+            .Greater => { hi = mid }
+        }
+    }
+    n
+}
+
+priv fn is_key(v: Value) -> bool { v is .Bool(_) | .Int(_) | .Uint(_) | .String(_) }
+
+priv fn key_rank(v: Value) -> u64 {
+    match v {
+        .Bool(_) => 0
+        .Int(_) | .Uint(_) => 1
+        _ => 2
+    }
+}
+
+/// A total order over keys.
+priv fn compare_keys(a: Value, b: Value) -> Ordering {
+    match compare(a, b) {
+        .Ordered(o) => o
+        _ => key_rank(a).cmp(key_rank(b))
+    }
+}
+
+/// Builds a map with string keys. Fails with `DuplicateKey` when a name repeats.
+pub fn Value.object(move fields: Vec<(str, Value)>) -> Value fails { Error } {
+    let entries: Vec<MapEntry> = []
+    for field in move fields {
+        let (name, value) = move field
+        entries.push(MapEntry { key: .String(move name), value: move value })
+    }
+    .Map(MapValue.from_entries(move entries)?)
+}
+
+/// The CEL name of the type of `v`: `int`, `null_type`, `google.protobuf.Timestamp`.
+pub fn Value.type_name(v: Value) -> str { type_name(v) }
+
+priv fn type_name(v: Value) -> str {
+    match v {
+        .Null => "null_type"
+        .Bool(_) => "bool"
+        .Int(_) => "int"
+        .Uint(_) => "uint"
+        .Double(_) => "double"
+        .String(_) => "string"
+        .Bytes(_) => "bytes"
+        .List(_) => "list"
+        .Map(_) => "map"
+        .Timestamp(_) => "google.protobuf.Timestamp"
+        .Duration(_) => "google.protobuf.Duration"
+        .Optional(_) => "optional_type"
+        .Ip(_) => "net.IP"
+        .Cidr(_) => "net.CIDR"
+        .Type(_) => "type"
+    }
+}
+
+/// Whether `name` is an undotted type name.
+priv fn is_type_name(name: str) -> bool {
+    let names = [
+        "bool", "bytes", "double", "int", "list", "map", "null_type", "string", "type", "uint",
+    ]
+    for n in names { if name == n { return true } }
+    false
+}
+
+/// CEL's `==`: numbers compare by value across `int`, `uint` and `double`, `NaN` equals nothing,
+/// and values of other different types are unequal.
+pub fn Value.equals(a: Value, b: Value) -> bool {
+    match (a, b) {
+        (.Null, .Null) => true
+        (.List(x), .List(y)) => {
+            if x.len() != y.len() { return false }
+            for i in 0..x.len() { if !x[i].equals(y[i]) { return false } }
+            true
+        }
+        (.Map(x), .Map(y)) => {
+            if x.entries.len() != y.entries.len() { return false }
+            for i in 0..x.entries.len() {
+                if !x.entries[i].key.equals(y.entries[i].key) { return false }
+                if !x.entries[i].value.equals(y.entries[i].value) { return false }
+            }
+            true
+        }
+        (.Type(x), .Type(y)) => x == y
+        (.Ip(x), .Ip(y)) => x == y
+        (.Cidr(x), .Cidr(y)) => x == y
+        (.Optional(x), .Optional(y)) => {
+            if x.held.len() == 0 || y.held.len() == 0 { return x.held.len() == y.held.len() }
+            x.held[0].equals(y.held[0])
+        }
+        _ => compare(a, b) is .Ordered(.Equal)
+    }
+}
+
+/// The outcome of ordering two values.
+@derive(Copy, Eq, Show)
+priv enum Comparison {
+    Ordered(Ordering)
+    /// One side is `NaN`: every ordering is false.
+    Unordered
+    /// These types have no order.
+    Incomparable
+}
+
+/// Orders two values. An integer meets a double by rounding to the nearest double, as the
+/// conformance suite expects: `9223372036854775807 == 9223372036854775808.0`.
+priv fn compare(a: Value, b: Value) -> Comparison {
+    match (a, b) {
+        (.Bool(x), .Bool(y)) => .Ordered(if x == y { .Equal } else if y { .Less } else { .Greater })
+        (.Int(x), .Int(y)) => .Ordered(x.cmp(y))
+        (.Uint(x), .Uint(y)) => .Ordered(x.cmp(y))
+        (.Double(x), .Double(y)) => compare_doubles(x, y)
+        (.Int(x), .Uint(y)) => .Ordered(compare_int_uint(x, y))
+        (.Uint(x), .Int(y)) => .Ordered(reverse(compare_int_uint(y, x)))
+        (.Int(x), .Double(y)) => compare_doubles(x.to_f64(), y)
+        (.Double(x), .Int(y)) => compare_doubles(x, y.to_f64())
+        (.Uint(x), .Double(y)) => compare_doubles(x.to_f64(), y)
+        (.Double(x), .Uint(y)) => compare_doubles(x, y.to_f64())
+        (.String(x), .String(y)) => .Ordered(x.cmp(y))
+        (.Bytes(x), .Bytes(y)) => .Ordered(compare_bytes(x, y))
+        (.Timestamp(x), .Timestamp(y)) => .Ordered(x.cmp(y))
+        (.Duration(x), .Duration(y)) => .Ordered(x.cmp(y))
+        _ => .Incomparable
+    }
+}
+
+priv fn reverse(o: Ordering) -> Ordering {
+    match o { .Less => .Greater, .Equal => .Equal, .Greater => .Less }
+}
+
+priv fn compare_bytes(a: [u8], b: [u8]) -> Ordering {
+    let n = std.num.min(a.len(), b.len())
+    for i in 0..n {
+        if a[i] != b[i] { return a[i].cmp(b[i]) }
+    }
+    a.len().cmp(b.len())
+}
+
+priv fn compare_doubles(x: f64, y: f64) -> Comparison {
+    if x.is_nan() || y.is_nan() { return .Unordered }
+    if x < y { .Ordered(.Less) } else if x > y { .Ordered(.Greater) } else { .Ordered(.Equal) }
+}
+
+priv fn compare_int_uint(x: i64, y: u64) -> Ordering {
+    if x < 0 { .Less } else { x.to_u64().cmp(y) }
+}
+
+/// 2^63 and 2^64, both exact as doubles.
+priv const TWO_63: f64 = 9223372036854775808.0
+priv const TWO_64: f64 = 18446744073709551616.0
+
+/// What copying `n` bytes of text costs beyond the value holding them.
+priv fn text_cost(n: u64) -> u64 { n / 16 }
+
+/// What `cost_of` returns for a value that nests too deeply to walk.
+priv const TOO_DEEP: u64 = std.u64.MAX
+
+/// What copying or walking all of `v` costs, or `TOO_DEEP` past `room` levels. Stops soon after
+/// passing `limit`, so a caller with little budget left never pays for a large value.
+priv fn cost_of(v: Value, limit: u64, room: u64) -> u64 {
+    match v {
+        .String(s) => 1 + text_cost(s.len())
+        .Bytes(b) => 1 + text_cost(b.len())
+        .List(items) => {
+            if room == 0 { return TOO_DEEP }
+            let total: u64 = 1
+            for item in items {
+                if total > limit { return total }
+                let cost = cost_of(item, limit - total, room - 1)
+                if cost == TOO_DEEP { return TOO_DEEP }
+                total += cost
+            }
+            total
+        }
+        .Map(m) => {
+            if room == 0 { return TOO_DEEP }
+            let total: u64 = 1
+            for e in m.entries {
+                total += cost_of(e.key, 0, 0)
+                if total > limit { return total }
+                let cost = cost_of(e.value, limit - total, room - 1)
+                if cost == TOO_DEEP { return TOO_DEEP }
+                total += cost
+                if total > limit { return total }
+            }
+            total
+        }
+        .Optional(o) => {
+            if o.held.len() == 0 { return 1 }
+            if room == 0 { return TOO_DEEP }
+            let cost = cost_of(o.held[0], limit, room - 1)
+            if cost == TOO_DEEP { cost } else { cost + 1 }
+        }
+        _ => 1
+    }
+}
+
+/// Whether `v` nests at most `room` lists, maps and optionals deep.
+priv fn fits_depth(v: Value, room: u64) -> bool {
+    match v {
+        .List(items) => {
+            if room == 0 { return false }
+            for item in items { if !fits_depth(item, room - 1) { return false } }
+            true
+        }
+        .Map(m) => {
+            if room == 0 { return false }
+            for e in m.entries { if !fits_depth(e.value, room - 1) { return false } }
+            true
+        }
+        .Optional(o) => o.held.len() == 0 || (room > 0 && fits_depth(o.held[0], room - 1))
+        _ => true
+    }
+}

@@ -1,0 +1,382 @@
+/// Reads the suite's `simple` test files, evaluates each test and prints what passed, failed and
+/// was skipped, first without the type checker and then with it. Whether to skip is decided from the
+/// test alone, before anything runs.
+namespace conformance
+
+priv enum Outcome {
+    Passed
+    Failed(str)
+    Skipped(str)
+}
+
+/// A value the suite describes but `cel` can't hold, such as a protobuf message.
+@derive(Copy, Eq, Show)
+priv struct Unrepresentable {}
+
+/// Converts a `cel.expr.Value` message.
+priv fn to_value(fields: [Field]) -> cel.Value fails { Unrepresentable } {
+    if fields.len() != 1 { fail Unrepresentable {} }
+    let name = fields[0].name.clone()
+    match fields[0].value {
+        .Text(b) => match name {
+            "string_value" => .String(b.to_str() ?? fail Unrepresentable {})
+            "bytes_value" => .Bytes(b.clone())
+            "type_value" => .Type(b.to_str() ?? fail Unrepresentable {})
+            _ => fail Unrepresentable {}
+        }
+        .Word(w) => match name {
+            "null_value" => .Null
+            "bool_value" => .Bool(w == "true")
+            "int64_value" => .Int(std.num.parse_i64(w) ?? fail Unrepresentable {})
+            "uint64_value" => .Uint(std.num.parse_u64(w) ?? fail Unrepresentable {})
+            "double_value" => .Double(std.num.parse_f64(w) ?? fail Unrepresentable {})
+            _ => fail Unrepresentable {}
+        }
+        .Message(inner) => match name {
+            "list_value" => {
+                let out: Vec<cel.Value> = []
+                for f in inner { out.push(to_value(as_fields(f.value))?) }
+                .List(move out)
+            }
+            "map_value" => {
+                let out: Vec<cel.MapEntry> = []
+                for f in inner {
+                    let entry = as_fields(f.value)
+                    let key = to_value(message_field(entry, "key"))?
+                    let value = to_value(message_field(entry, "value"))?
+                    out.push(cel.MapEntry { key: move key, value: move value })
+                }
+                .Map(cel.MapValue.from_entries(move out) ?? fail Unrepresentable {})
+            }
+            "object_value" => to_time(inner)?
+            _ => fail Unrepresentable {}
+        }
+    }
+}
+
+/// Converts the two well-known messages that are CEL values of their own.
+priv fn to_time(fields: [Field]) -> cel.Value fails { Unrepresentable } {
+    if fields.len() != 1 { fail Unrepresentable {} }
+    let parts = as_fields(fields[0].value)
+    let seconds = if has_field(parts, "seconds") { text_field(parts, "seconds") } else { "0" }
+    let nanos = if has_field(parts, "nanos") { text_field(parts, "nanos") } else { "0" }
+    let s = std.num.parse_i64(seconds) ?? fail Unrepresentable {}
+    let n = std.num.parse_i64(nanos) ?? fail Unrepresentable {}
+    match fields[0].name {
+        "type.googleapis.com/google.protobuf.Duration" =>
+            .Duration(cel.Duration.from_parts(s, n.to_i32()) ?? fail Unrepresentable {})
+        "type.googleapis.com/google.protobuf.Timestamp" =>
+            .Timestamp(cel.Timestamp.from_unix(s, n.to_u32()) ?? fail Unrepresentable {})
+        _ => fail Unrepresentable {}
+    }
+}
+
+/// Exact equality: same types all the way down, `-0.0` unlike `0.0`, and `NaN` like `NaN`.
+priv fn same(a: cel.Value, b: cel.Value) -> bool {
+    match (a, b) {
+        (.Double(x), .Double(y)) => x.to_bits() == y.to_bits() || (x.is_nan() && y.is_nan())
+        (.List(x), .List(y)) => {
+            if x.len() != y.len() { return false }
+            for i in 0..x.len() { if !same(x[i], y[i]) { return false } }
+            true
+        }
+        (.Map(x), .Map(y)) => {
+            if x.len() != y.len() { return false }
+            let (left, right) = (x.entries_view(), y.entries_view())
+            for i in 0..left.len() {
+                if !same(left[i].key, right[i].key) || !same(left[i].value, right[i].value) { return false }
+            }
+            true
+        }
+        _ => a == b
+    }
+}
+
+/// Whether `expr` builds or names a protobuf message: an upper-case word before `{`, or one of
+/// the test messages.
+priv fn uses_message(expr: str) -> bool {
+    if expr.contains("TestAllTypes") || expr.contains("TestRequired") || expr.contains("GlobalEnum") { return true }
+    let word_from: u64 = 0
+    for i in 0..expr.len() {
+        let b = expr.byte(i)
+        if b == '{' && i > word_from {
+            let first = expr.byte(word_from)
+            if first >= 'A' && first <= 'Z' { return true }
+        }
+        let word = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+        if !word { word_from = i + 1 }
+    }
+    false
+}
+
+/// Whether `expr` asks for a time zone by name, as in `getDate('Australia/Sydney')`.
+priv fn uses_named_zone(expr: str) -> bool {
+    for area in ["'America/", "'Asia/", "'Australia/", "'Europe/", "'US/"] {
+        if expr.contains(area) { return true }
+    }
+    false
+}
+
+/// The libraries a file's tests may use. The files for standard CEL run without any, as an
+/// application does unless it asks.
+priv fn file_libraries(file: str) -> Vec<cel.Library> {
+    match file {
+        "macros2.textproto" => [.TwoVariableMacros]
+        "string_ext.textproto" => [.Strings]
+        "math_ext.textproto" => [.Math]
+        "sets_ext.textproto" => [.Sets]
+        "lists_ext.textproto" => [.Lists]
+        "encoders_ext.textproto" => [.Encoders]
+        "bindings_ext.textproto" => [.Bindings]
+        "optionals.textproto" => [.Optionals]
+        "regex_ext.textproto" => [.Regex]
+        "network_ext.textproto" => [.Network]
+        // Some of its tests are about optionals.
+        "type_deduction.textproto" => [.Optionals]
+        _ => []
+    }
+}
+
+/// Why this file is out of scope, or `""`.
+priv fn file_reason(file: str) -> str {
+    if file_libraries(file).len() > 0 { return "" }
+    if file.ends_with("_ext.textproto") || file == "optionals.textproto" { return "extension library" }
+    ""
+}
+
+priv fn skip_reason(fields: [Field], checked: bool) -> str {
+    let expr = text_field(fields, "expr")
+    if !checked && text_field(fields, "check_only") == "true" { return "tests of the type checker alone" }
+    if checked && text_field(fields, "disable_check") == "true" { return "tests that turn the checker off" }
+    if has_field(fields, "unknown") || has_field(fields, "any_unknowns") { return "unknown values" }
+    if uses_message(expr) { return "protobuf messages" }
+    if uses_named_zone(expr) { return "named time zones" }
+    ""
+}
+
+priv fn build_env(fields: [Field]) -> cel.Env fails { Unrepresentable, cel.Error } {
+    let env = cel.Env.new()
+    env.set_container(text_field(fields, "container"))?
+    for f in fields {
+        if f.name != "bindings" { continue }
+        let binding = as_fields(f.value)
+        let value = message_field(message_field(binding, "value"), "value")
+        env.bind(text_field(binding, "key"), to_value(value)?)?
+    }
+    env
+}
+
+/// Converts a `cel.expr.Type` message.
+priv fn to_type(fields: [Field]) -> cel.Type fails { Unrepresentable } {
+    if fields.len() != 1 { fail Unrepresentable {} }
+    let inner = as_fields(fields[0].value)
+    match fields[0].name {
+        "dyn" => .Dyn
+        "null" => .Null
+        "primitive" => match text_field(fields, "primitive") {
+            "BOOL" => .Bool
+            "INT64" => .Int
+            "UINT64" => .Uint
+            "DOUBLE" => .Double
+            "STRING" => .String
+            "BYTES" => .Bytes
+            _ => fail Unrepresentable {}
+        }
+        "well_known" => match text_field(fields, "well_known") {
+            "DURATION" => .Duration
+            "TIMESTAMP" => .Timestamp
+            _ => fail Unrepresentable {}
+        }
+        "message_type" => match text_field(fields, "message_type") {
+            "google.protobuf.Duration" => .Duration
+            "google.protobuf.Timestamp" => .Timestamp
+            _ => fail Unrepresentable {}
+        }
+        "list_type" => cel.Type.list(to_type(message_field(inner, "elem_type"))?)
+        "map_type" => cel.Type.map(to_type(message_field(inner, "key_type"))?, to_type(message_field(inner, "value_type"))?)
+        "type" => if inner.len() == 0 { cel.Type.type_of(.Dyn) } else { cel.Type.type_of(to_type(inner)?) }
+        "type_param" => .Parameter(text_field(fields, "type_param"))
+        "abstract_type" => {
+            let parameters: Vec<cel.Type> = []
+            for f in inner { if f.name == "parameter_types" { parameters.push(to_type(as_fields(f.value))?) } }
+            match text_field(inner, "name") {
+                "optional_type" if parameters.len() == 1 => cel.Type.optional(parameters[0].clone())
+                "net.IP" => .Ip
+                "net.CIDR" => .Cidr
+                name => .Named { name, parameters }
+            }
+        }
+        _ => fail Unrepresentable {}
+    }
+}
+
+/// Stands in for functions that the suite only declares.
+priv fn no_body(_args: [cel.Value]) -> Result<cel.Value, cel.Error> {
+    .Err(cel.Error.new(.Unsupported, "declared without a body"))
+}
+
+/// `options` with the variables, functions and container that the test declares.
+priv fn declare(fields: [Field], options: cel.Options) -> cel.Options fails { Unrepresentable, cel.Error } {
+    let declarations = cel.Declarations.new()
+    let functions: Vec<cel.Function> = []
+    declarations.set_container(text_field(fields, "container"))?
+    for f in fields {
+        if f.name != "type_env" { continue }
+        let declared = as_fields(f.value)
+        let name = text_field(declared, "name")
+        if has_field(declared, "ident") {
+            declarations.declare(name, to_type(message_field(message_field(declared, "ident"), "type"))?)?
+        }
+        for g in message_field(declared, "function") {
+            if g.name != "overloads" { continue }
+            let overload = as_fields(g.value)
+            let parameters: Vec<cel.Type> = []
+            for p in overload { if p.name == "params" { parameters.push(to_type(as_fields(p.value))?) } }
+            let result = to_type(message_field(overload, "result_type"))?
+            functions.push(cel.Function {
+                name: name.clone(),
+                style: if text_field(overload, "is_instance_function") == "true" { .Method } else { .Global },
+                parameters: [p.value_type() for p in parameters],
+                result: result.value_type(),
+                run: no_body,
+                signature: .Some(cel.Signature { parameters, result }),
+            })
+        }
+    }
+    cel.Options { libraries: options.libraries.clone(), functions, declarations: .Some(move declarations) }
+}
+
+/// Runs one test through the checker: it has to be accepted, with the type that the test wants if it
+/// says one, and then give what it gives without the checker.
+priv fn run_checked(fields: [Field], options: cel.Options) -> Outcome {
+    let reason = skip_reason(fields, true)
+    if reason.len() > 0 { return .Skipped(reason) }
+    let declared = try { declare(fields, options)? } catch {
+        Unrepresentable {} => return .Skipped("protobuf messages")
+        cel.Error { detail, .. } => return .Failed("bad declaration: $detail")
+    }
+    let wanted = message_field(message_field(fields, "typed_result"), "deduced_type")
+    let want: Option<cel.Type> = .None
+    if wanted.len() > 0 {
+        want = .Some(try { to_type(wanted)? } catch { Unrepresentable {} => return .Skipped("protobuf messages") })
+    }
+    // One test wants the error that cel-go's checker gives, by its words.
+    let message = text_field(message_field(message_field(fields, "eval_error"), "errors"), "message")
+    let refusal = message.starts_with("found no matching overload")
+    let program = try { cel.compile_with(text_field(fields, "expr"), declared)? } catch {
+        e => return if refusal && e.kind is .NoSuchOverload { .Passed } else { .Failed("refused: ${e.kind}: ${e.message()}") }
+    }
+    if refusal { return .Failed("wanted the checker to refuse it") }
+    if want is .Some(t) {
+        let got = match program.result_type() { .Some(found) => found.text(), .None => "none" }
+        if got != t.text() { return .Failed("wanted type ${t.text()}, got $got") }
+    }
+    if text_field(fields, "check_only") == "true" { return .Passed }
+    run_test(fields, declared, true)
+}
+
+priv fn evaluate(source: str, env: cel.Env, options: cel.Options) -> cel.Value fails { cel.Error } {
+    cel.compile_with(source, options)?.eval(env)?
+}
+
+priv fn run_test(fields: [Field], options: cel.Options, checked: bool) -> Outcome {
+    let reason = skip_reason(fields, checked)
+    if reason.len() > 0 { return .Skipped(reason) }
+    let env = try { build_env(fields)? } catch {
+        Unrepresentable {} => return .Skipped("protobuf messages")
+        cel.Error { detail, .. } => return .Failed("bad binding: $detail")
+    }
+    let wants_error = has_field(fields, "eval_error") || has_field(fields, "any_eval_errors")
+    let want: cel.Value = .Bool(true)
+    if !wants_error {
+        let expected = if has_field(fields, "typed_result") {
+            message_field(message_field(fields, "typed_result"), "result")
+        } else {
+            message_field(fields, "value")
+        }
+        if expected.len() > 0 {
+            want = try { to_value(expected)? } catch { Unrepresentable {} => return .Skipped("protobuf messages") }
+        }
+    }
+    match try evaluate(text_field(fields, "expr"), env, options) {
+        .Ok(got) => {
+            if wants_error { return .Failed("wanted an error, got $got") }
+            if same(got, want) { .Passed } else { .Failed("wanted $want, got $got") }
+        }
+        .Err(e) => {
+            // An error only counts when it comes from evaluating, not from a gap in this library.
+            let honest = !e.is_limit() && !(e.kind is .Syntax | .Unsupported)
+            if wants_error && honest { .Passed } else { .Failed("${e.kind}: ${e.message()}") }
+        }
+    }
+}
+
+priv struct Totals {
+    passed: u64
+    failed: u64
+    skipped: u64
+    reasons: std.OrderedMap<str, u64>
+}
+
+priv fn count_skip(mut totals: Totals, reason: str) {
+    totals.skipped += 1
+    let n = totals.reasons.get_cloned(reason) ?? 0
+    totals.reasons.insert(reason.clone(), n + 1)
+}
+
+priv fn run_file(path: str, file: str, checked: bool, mut totals: Totals) -> () needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, Malformed } {
+    let suite = parse_textproto(std.sys.Fs.read_text(path)?)?
+    let whole = file_reason(file)
+    let options = cel.Options { libraries: file_libraries(file) }
+    let (passed, failed, skipped) = (totals.passed, totals.failed, totals.skipped)
+    for section in suite {
+        if section.name != "section" { continue }
+        let tests = as_fields(section.value)
+        let section_name = text_field(tests, "name")
+        for case in tests {
+            if case.name != "test" { continue }
+            let fields = as_fields(case.value)
+            if whole.len() > 0 {
+                count_skip(mut totals, whole)
+                continue
+            }
+            match if checked { run_checked(fields, options) } else { run_test(fields, options, false) } {
+                .Passed => { totals.passed += 1 }
+                .Skipped(reason) => count_skip(mut totals, reason)
+                .Failed(why) => {
+                    totals.failed += 1
+                    std.sys.Stdio.write_out("FAIL $file/$section_name/${text_field(fields, "name")}: $why\n")?
+                }
+            }
+        }
+    }
+    let line = "$file: ${totals.passed - passed} passed, ${totals.failed - failed} failed, ${totals.skipped - skipped} skipped\n"
+    std.sys.Stdio.write_out(line)?
+}
+
+/// Runs every `.textproto` file in the directory given as the first argument, by default the
+/// vendored `conformance/testdata`. Exits with 1 if a test failed.
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, Malformed } {
+    let args = std.os.args()
+    let dir = if args.len() > 0 { args[0].clone() } else { "conformance/testdata" }
+    let files = [e.name.clone() for e in std.sys.Fs.list(dir)? if e.name.ends_with(".textproto")]
+    files.sort()
+    let failed: u64 = 0
+    for checked in [false, true] {
+        std.sys.Stdio.write_out(if checked { "\nwith the type checker\n" } else { "without the type checker\n" })?
+        failed += run_all(dir, files, checked)?
+    }
+    if failed > 0 { 1 } else { 0 }
+}
+
+/// Runs the tests of all files and prints the totals. Gives how many failed.
+priv fn run_all(dir: str, files: [str], checked: bool) -> u64 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, Malformed } {
+    let totals = Totals { passed: 0, failed: 0, skipped: 0, reasons: std.OrderedMap.new() }
+    for file in files { run_file(std.path.join(dir, file), file, checked, mut totals)? }
+    std.sys.Stdio.write_out("total: ${totals.passed} passed, ${totals.failed} failed, ${totals.skipped} skipped\n")?
+    for i in 0..totals.reasons.len() {
+        let .Some(reason) = totals.reasons.key_view_at(i) else { break }
+        std.sys.Stdio.write_out("  skipped for $reason: ${totals.reasons.get_cloned(reason) ?? 0}\n")?
+    }
+    totals.failed
+}

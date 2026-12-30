@@ -1,0 +1,671 @@
+/// The evaluator: a tree walk that pays for every step and copy out of one budget.
+namespace cel
+
+priv struct Machine {
+    /// Cost units left.
+    left: u64
+    /// The macro variables, outermost first; `NodeKind.Local` indexes this.
+    locals: Vec<Value>
+    /// `cel.bind` variables whose value failed, by position. Reading one fails; not reading it
+    /// is fine, as in cel-go.
+    failed: Vec<(u64, Error)>
+}
+
+/// Evaluates with the limits that the program was compiled with.
+pub fn Program.eval(program: Program, env: Env) -> Value fails { Error } { program.eval_with(env, program.limits)? }
+
+/// Evaluates within `limits.max_cost` instead of the program's own. The other limits applied when it
+/// was compiled.
+pub fn Program.eval_with(program: Program, env: Env, limits: Limits) -> Value fails { Error } {
+    let m = Machine { left: limits.max_cost, locals: [], failed: [] }
+    eval_node(program, env, mut m, program.root)?
+}
+
+/// Like `eval_with`, and also tells what the evaluation cost, to help choose a `max_cost`.
+pub fn Program.eval_measured(program: Program, env: Env, limits: Limits) -> (Value, u64) fails { Error } {
+    let m = Machine { left: limits.max_cost, locals: [], failed: [] }
+    let value = eval_node(program, env, mut m, program.root)?
+    (move value, limits.max_cost - m.left)
+}
+
+/// Evaluates a condition with the limits that the program was compiled with. A result that isn't a
+/// bool fails with `NoSuchOverload`, so it can't be mistaken for either answer.
+pub fn Program.eval_bool(program: Program, env: Env) -> bool fails { Error } {
+    program.eval_bool_with(env, program.limits)?
+}
+
+/// `eval_bool` within `limits.max_cost` instead of the program's own.
+pub fn Program.eval_bool_with(program: Program, env: Env, limits: Limits) -> bool fails { Error } {
+    match program.eval_with(env, limits)? {
+        .Bool(b) => b
+        other => fail placed(
+            Fault { kind: .NoSuchOverload, detail: "expected a bool result but got ${type_name(other)}" },
+            program.nodes[program.root].at,
+        )
+    }
+}
+
+/// Compiles and evaluates `source` once.
+pub fn eval(source: str, env: Env) -> Value fails { Error } { compile(source)?.eval(env)? }
+
+priv fn cost_exceeded(at: Position) -> Error {
+    Error { kind: .CostExceeded, at: .Some(at), detail: "evaluation cost limit exceeded" }
+}
+
+priv fn charge(mut m: Machine, cost: u64, at: Position) -> () fails { Error } {
+    if cost > m.left {
+        m.left = 0
+        fail cost_exceeded(at)
+    }
+    m.left -= cost
+}
+
+/// What to do with a value that is reached by name, so that asking about a large bound value
+/// doesn't copy it.
+priv enum Action {
+    Take
+    HasField(str)
+    Size
+    Contains(Value)
+}
+
+/// Recurses for every level of nesting, so its frame has to stay small: anything with temporaries
+/// of its own belongs in a function that isn't inlined.
+priv fn eval_node(p: Program, env: Env, mut m: Machine, id: u64) -> Value fails { Error } {
+    let at = p.nodes[id].at
+    charge(mut m, 1, at)?
+    match p.nodes[id].kind {
+        .Literal(v) => {
+            charge(mut m, cost_of(v, m.left, 0), at)?
+            v.clone()
+        }
+        .Name { .. } | .Variable(_) | .Local(_) | .Select { .. } | .Index { .. } => eval_place(p, env, mut m, id, .Take, at)?
+        .Has { operand, field } => {
+            charge(mut m, text_cost(field.len()), at)?
+            eval_place(p, env, mut m, operand, .HasField(field.clone()), at)?
+        }
+        .In { needle, haystack } => {
+            let wanted = eval_node(p, env, mut m, needle)?
+            eval_place(p, env, mut m, haystack, .Contains(move wanted), at)?
+        }
+        .Negate { operand, count } => eval_negate(p, env, mut m, operand, count, at)?
+        .Not { operand, count } => eval_not(p, env, mut m, operand, count, at)?
+        .And(terms) => eval_logic(p, env, mut m, terms, false, at)?
+        .Or(terms) => eval_logic(p, env, mut m, terms, true, at)?
+        .Conditional { condition, yes, no } => {
+            let chosen = if eval_condition(p, env, mut m, condition, at)? { yes } else { no }
+            eval_node(p, env, mut m, chosen)?
+        }
+        .Call { function, args } => {
+            if function is .Library(f) && (f is .Or | .OrValue) && args.len() == 2 {
+                return eval_or(p, env, mut m, f, args[0], args[1], at)?
+            }
+            if function is .Size && args.len() == 1 { return eval_place(p, env, mut m, args[0], .Size, at)? }
+            eval_call(p, env, mut m, function, args, at)?
+        }
+        .UnknownCall(name) => {
+            charge(mut m, text_cost(name.len()), at)?
+            fail Error { kind: .UnknownFunction, at: .Some(at), detail: "unknown function: $name" }
+        }
+        .List { items, optional } => eval_list(p, env, mut m, items, optional)?
+        .Map { entries, optional } => eval_map(p, env, mut m, entries, optional, at)?
+        .MapOptional { operand, body, flat } => eval_map_optional(p, env, mut m, operand, body, flat, at)?
+        .Bind { value, body } => eval_bind(p, env, mut m, value, body)?
+        .Fold { .. } => eval_fold(p, env, mut m, id, at)?
+    }
+}
+
+@inline(never)
+priv fn eval_negate(p: Program, env: Env, mut m: Machine, operand: u64, count: u64, at: Position) -> Value fails { Error } {
+    let v = eval_node(p, env, mut m, operand)?
+    try { negate(v, count)? } catch { f => fail placed(move f, at) }
+}
+
+@inline(never)
+priv fn eval_not(p: Program, env: Env, mut m: Machine, operand: u64, count: u64, at: Position) -> Value fails { Error } {
+    match eval_node(p, env, mut m, operand)? {
+        .Bool(b) => .Bool(if count % 2 == 1 { !b } else { b })
+        other => fail placed(no_overload("!", [move other]), at)
+    }
+}
+
+@inline(never)
+priv fn eval_condition(p: Program, env: Env, mut m: Machine, condition: u64, at: Position) -> bool fails { Error } {
+    match eval_node(p, env, mut m, condition)? {
+        .Bool(b) => b
+        other => fail placed(no_overload("?:", [move other]), at)
+    }
+}
+
+@inline(never)
+priv fn eval_call(p: Program, env: Env, mut m: Machine, f: Builtin, args: [u64], at: Position) -> Value fails { Error } {
+    let values: Vec<Value> = []
+    for arg in args { values.push(eval_node(p, env, mut m, arg)?) }
+    match f {
+        .Custom(id) => return call_custom(p.functions, id, values, mut m.left, at)?
+        .Library(g) =>
+            return try { call_library(g, move values, mut m.left)? } catch { fault => fail placed(move fault, at) }
+        .Reverse { strings, lists } =>
+            return try { reverse_value(strings, lists, move values, mut m.left)? } catch { fault => fail placed(move fault, at) }
+        .Matches =>
+            return try { .Bool(match_pattern(values, mut m.left)?) } catch { fault => fail placed(move fault, at) }
+        _ => ()
+    }
+    charge(mut m, call_cost(f, values), at)?
+    try { call_builtin(f, move values)? } catch { fault => fail placed(move fault, at) }
+}
+
+/// `or` and `orValue`, which evaluate their argument only for an empty optional.
+@inline(never)
+priv fn eval_or(p: Program, env: Env, mut m: Machine, f: LibraryFn, first: u64, second: u64, at: Position) -> Value fails { Error } {
+    let value = eval_node(p, env, mut m, first)?
+    if !(value is .Optional(_)) { fail placed(no_overload(library_name(f), [move value]), at) }
+    if held_value(value) is .Some(_) { return if f is .Or { move value } else { take_optional(move value) ?? .Null } }
+    let other = eval_node(p, env, mut m, second)?
+    if f is .Or && !(other is .Optional(_)) { fail placed(no_overload("or", [move value, move other]), at) }
+    move other
+}
+
+/// `optMap` and `optFlatMap`.
+@inline(never)
+priv fn eval_map_optional(p: Program, env: Env, mut m: Machine, operand: u64, body: u64, flat: bool, at: Position) -> Value fails { Error } {
+    let name = if flat { "optFlatMap" } else { "optMap" }
+    let value = eval_node(p, env, mut m, operand)?
+    if !(value is .Optional(_)) { fail placed(no_overload(name, [move value]), at) }
+    let first = take_optional(move value) ?? return no_value()
+    let (result, _) = eval_body(p, env, mut m, body, Item { first: move first, second: .None })
+    let made = result?
+    if !flat { return some_value(move made) }
+    if !(made is .Optional(_)) { fail placed(no_overload("optFlatMap result", [move made]), at) }
+    move made
+}
+
+/// The value of an item or entry written with a `?`, or `.None` to leave it out.
+priv fn eval_optional_item(p: Program, env: Env, mut m: Machine, id: u64) -> Option<Value> fails { Error } {
+    let value = eval_node(p, env, mut m, id)?
+    if !(value is .Optional(_)) { fail placed(no_overload("?", [move value]), p.nodes[id].at) }
+    take_optional(move value)
+}
+
+/// Whether the item at `at` was written with a `?`. `next` counts those passed.
+priv fn is_optional(optional: [u64], mut next: u64, at: u64) -> bool {
+    let found = next < optional.len() && optional[next] == at
+    if found { next += 1 }
+    found
+}
+
+@inline(never)
+priv fn eval_list(p: Program, env: Env, mut m: Machine, items: [u64], optional: [u64]) -> Value fails { Error } {
+    let out: Vec<Value> = []
+    let next: u64 = 0
+    for i in 0..items.len() {
+        if is_optional(optional, mut next, i) {
+            if eval_optional_item(p, env, mut m, items[i])? is .Some(v) { out.push(move v) }
+        } else {
+            out.push(eval_node(p, env, mut m, items[i])?)
+        }
+    }
+    .List(move out)
+}
+
+@inline(never)
+priv fn eval_map(p: Program, env: Env, mut m: Machine, pairs: [(u64, u64)], optional: [u64], at: Position) -> Value fails { Error } {
+    let entries: Vec<MapEntry> = []
+    let next: u64 = 0
+    for i in 0..pairs.len() {
+        let key = eval_node(p, env, mut m, pairs[i].0)?
+        let value = if is_optional(optional, mut next, i) {
+            eval_optional_item(p, env, mut m, pairs[i].1)? ?? continue
+        } else {
+            eval_node(p, env, mut m, pairs[i].1)?
+        }
+        entries.push(MapEntry { key: move key, value: move value })
+    }
+    try { .Map(build_map(move entries)?) } catch { fault => fail placed(move fault, at) }
+}
+
+/// Combines terms with `&&` (`decisive` is false) or `||` (`decisive` is true). One decisive term
+/// settles the result whatever the others do, so errors wait until every term has been tried.
+/// Limits are not errors of a term and end the evaluation at once.
+@inline(never)
+priv fn eval_logic(p: Program, env: Env, mut m: Machine, terms: [u64], decisive: bool, at: Position) -> Value fails { Error } {
+    let pending: Option<Error> = .None
+    for term in terms {
+        let (settled, error) = check_term(try eval_node(p, env, mut m, term), decisive, at)?
+        if settled { return .Bool(decisive) }
+        if pending is .None { pending = move error }
+    }
+    if move pending is .Some(e) { fail move e }
+    .Bool(!decisive)
+}
+
+/// Whether a term settles its `&&` or `||`, or the error to report if no other term does.
+priv fn check_term(move result: Result<Value, Error>, decisive: bool, at: Position) -> (bool, Option<Error>) fails { Error } {
+    if result is .Ok(.Bool(b)) { return (b == decisive, .None) }
+    match move result {
+        .Ok(other) => (false, .Some(placed(no_overload(if decisive { "||" } else { "&&" }, [move other]), at)))
+        .Err(e) => {
+            if e.is_limit() { fail move e }
+            (false, .Some(move e))
+        }
+    }
+}
+
+/// What a macro's variables stand for at one step: the element or key, or the index or key and
+/// then the value.
+priv struct Item { first: Value, second: Option<Value> }
+
+/// Evaluates `body` with `item` as the innermost macro variables, and gives `item` back. They are
+/// gone afterwards even when `body` fails, because `||` may carry on from there.
+priv fn eval_body(p: Program, env: Env, mut m: Machine, body: u64, move item: Item) -> (Result<Value, Error>, Item) {
+    let Item { first, second } = move item
+    let pairs = second is .Some(_)
+    m.locals.push(move first)
+    if move second is .Some(value) { m.locals.push(move value) }
+    let result = try eval_node(p, env, mut m, body)
+    let back: Option<Value> = if pairs { .Some(m.locals.pop() ?? .Null) } else { .None }
+    (move result, Item { first: m.locals.pop() ?? .Null, second: move back })
+}
+
+/// `cel.bind`. A value that fails only matters when `body` reads the variable.
+@inline(never)
+priv fn eval_bind(p: Program, env: Env, mut m: Machine, value: u64, body: u64) -> Value fails { Error } {
+    let outer = m.failed.len()
+    let bound: Value = match try eval_node(p, env, mut m, value) {
+        .Ok(v) => move v
+        .Err(e) => {
+            if e.is_limit() { fail move e }
+            m.failed.push((m.locals.len(), move e))
+            .Null
+        }
+    }
+    let (result, _) = eval_body(p, env, mut m, body, Item { first: move bound, second: .None })
+    m.failed.truncate(outer)
+    result?
+}
+
+/// What is left of a macro's range, last step first, so that a step moves out what it needs and the
+/// range is never copied.
+priv struct Range {
+    items: Vec<Value>
+    entries: Vec<MapEntry>
+    /// The index of the next item.
+    index: i64
+}
+
+@inline(never)
+priv fn open_range(move range: Value, what: str, at: Position) -> Range fails { Error } {
+    let out = Range { items: [], entries: [], index: 0 }
+    match move range {
+        .List(items) => { out.items = move items }
+        .Map(map) => { out.entries = move map.entries }
+        other => fail placed(no_overload(what, [move other]), at)
+    }
+    out.items.reverse()
+    out.entries.reverse()
+    out
+}
+
+priv fn next_item(mut range: Range, pairs: bool) -> Option<Item> {
+    if (try range.items.pop()) is .Ok(item) {
+        range.index += 1
+        return .Some(if pairs {
+            Item { first: .Int(range.index - 1), second: .Some(move item) }
+        } else {
+            Item { first: move item, second: .None }
+        })
+    }
+    let entry = range.entries.pop() ?? return .None
+    let MapEntry { key, value } = move entry
+    .Some(Item { first: move key, second: if pairs { .Some(move value) } else { .None } })
+}
+
+@inline(never)
+priv fn eval_fold(p: Program, env: Env, mut m: Machine, id: u64, at: Position) -> Value fails { Error } {
+    let .Fold { kind, pairs, range, filter, body } = p.nodes[id].kind else { return .Null }
+    let what = macro_name(kind, pairs)
+    let rest = open_range(eval_node(p, env, mut m, range)?, what, at)?
+    let kept: Vec<Value> = []
+    let entries: Vec<MapEntry> = []
+    let matches: u64 = 0
+    let pending: Option<Error> = .None
+    while next_item(mut rest, pairs) is .Some(element) {
+        charge(mut m, 1, at)?
+        let item = move element
+        if filter is .Some(condition) {
+            let (result, back) = eval_body(p, env, mut m, condition, move item)
+            if !as_condition(move result, what, at)? { continue }
+            item = move back
+        }
+        let (result, back) = eval_body(p, env, mut m, body, move item)
+        match kind {
+            .All | .Exists => {
+                let decisive = kind is .Exists
+                let (settled, error) = check_term(move result, decisive, at)?
+                if settled { return .Bool(decisive) }
+                if pending is .None { pending = move error }
+            }
+            .ExistsOne => { if as_condition(move result, what, at)? { matches += 1 } }
+            .Filter => { if as_condition(move result, what, at)? { kept.push(back.first) } }
+            .Map => kept.push(result?)
+            .SortBy => entries.push(MapEntry { key: result?, value: back.first })
+            .TransformMap => entries.push(MapEntry { key: back.first, value: result? })
+            .TransformMapEntry => {
+                match result? {
+                    .Map(made) => { for entry in move made.entries { entries.push(move entry) } }
+                    other => fail placed(no_overload("$what result", [move other]), at)
+                }
+            }
+        }
+    }
+    if move pending is .Some(e) { fail move e }
+    finish_fold(kind, what, matches, move kept, move entries, mut m, at)?
+}
+
+/// The result of a macro whose steps all ran.
+@inline(never)
+priv fn finish_fold(kind: Macro, what: str, matches: u64, move kept: Vec<Value>, move entries: Vec<MapEntry>, mut m: Machine, at: Position) -> Value fails { Error } {
+    match kind {
+        .All => .Bool(true)
+        .Exists => .Bool(false)
+        .ExistsOne => .Bool(matches == 1)
+        .Filter | .Map => .List(move kept)
+        .SortBy => {
+            // One charge per element so far; sorting takes more.
+            try { sort_pairs(mut entries, what, mut m.left)? } catch { fault => fail placed(move fault, at) }
+            for pair in move entries { kept.push(pair.value) }
+            .List(move kept)
+        }
+        .TransformMap | .TransformMapEntry =>
+            try { .Map(build_map(move entries)?) } catch { fault => fail placed(move fault, at) }
+    }
+}
+
+priv fn as_condition(move result: Result<Value, Error>, what: str, at: Position) -> bool fails { Error } {
+    match result? {
+        .Bool(b) => b
+        other => fail placed(no_overload("$what condition", [move other]), at)
+    }
+}
+
+priv fn macro_name(kind: Macro, pairs: bool) -> str {
+    match kind {
+        .All => "all"
+        .Exists => "exists"
+        .ExistsOne => if pairs { "existsOne" } else { "exists_one" }
+        .Map => if pairs { "transformList" } else { "map" }
+        .Filter => "filter"
+        .SortBy => "sortBy"
+        .TransformMap => "transformMap"
+        .TransformMapEntry => "transformMapEntry"
+    }
+}
+
+/// Evaluates `id` and applies `action` to the result. A chain such as `a.b[i].c` is walked by
+/// reference from its root, so only the part that is kept gets copied.
+@inline(never)
+priv fn eval_place(p: Program, env: Env, mut m: Machine, id: u64, move action: Action, at: Position) -> Value fails { Error } {
+    // The selections and indexes from the outside in, with each index's value.
+    let steps: Vec<Step> = []
+    let base = id
+    while true {
+        match p.nodes[base].kind {
+            .Select { operand, field, .. } => {
+                charge(mut m, 1 + text_cost(field.len()), at)?
+                steps.push(Step { node: base, key: .Null })
+                base = operand
+            }
+            .Index { operand, index, .. } => {
+                let key = eval_node(p, env, mut m, index)?
+                steps.push(Step { node: base, key: move key })
+                base = operand
+            }
+            _ => break
+        }
+    }
+    steps.reverse()
+    match p.nodes[base].kind {
+        .Local(slot) => {
+            if failed_binding(m, slot) is .Some(e) {
+                // The error may name a very long field.
+                charge(mut m, text_cost(e.detail.len()), at)?
+                fail move e
+            }
+            let (value, cost) = finish_place(p, m.locals[slot], steps, action, m.left, at)?
+            charge(mut m, cost, at)?
+            move value
+        }
+        .Name { name, absolute } => {
+            charge(mut m, 1 + text_cost(name.len()), at)?
+            let (root, used) = resolve_name(p, env, mut m, name, absolute, steps, p.nodes[base].at)?
+            let rest = steps.view_of()[used..steps.len()]
+            let (value, cost) = match root {
+                .Binding(i) => finish_place(p, env.bindings[i].value, rest, action, m.left, at)?
+                .Type(t) => finish_place(p, .Type(t), rest, action, m.left, at)?
+            }
+            charge(mut m, cost, at)?
+            move value
+        }
+        .Variable(name) => {
+            let base_at = p.nodes[base].at
+            charge(mut m, 1 + text_cost(name.len()), base_at)?
+            let i = find_named(env.bindings, name) ?? fail Error {
+                kind: .UndeclaredReference, at: .Some(base_at), detail: "'$name' is declared but not bound"
+            }
+            let (value, cost) = finish_place(p, env.bindings[i].value, steps, action, m.left, at)?
+            charge(mut m, cost, at)?
+            move value
+        }
+        _ => {
+            let root = eval_node(p, env, mut m, base)?
+            // Nothing to walk and nothing to ask: hand the value over instead of copying it.
+            if steps.len() == 0 && action is .Take { return move root }
+            let (value, cost) = finish_place(p, root, steps, action, m.left, at)?
+            charge(mut m, cost, at)?
+            move value
+        }
+    }
+}
+
+/// Why the `cel.bind` variable at `slot` has no value.
+priv fn failed_binding(m: Machine, slot: u64) -> Option<Error> {
+    for f in m.failed { if f.0 == slot { return .Some(f.1.clone()) } }
+    .None
+}
+
+priv struct Step {
+    /// The `Select` or `Index` node.
+    node: u64
+    /// The index's value; unused for a field.
+    key: Value
+}
+
+priv enum Root { Binding(u64), Type(str) }
+
+/// What `name` followed by `steps` refers to, and how many of the steps belong to the name: the
+/// longest dotted prefix that is bound wins, then the longest that is a type.
+priv fn resolve_name(p: Program, env: Env, mut m: Machine, name: str, absolute: bool, steps: [Step], at: Position) -> (Root, u64) fails { Error } {
+    let names: Vec<str> = [name.clone()]
+    if env.dotted || env.prefixes.len() > 0 {
+        // Every plain field that follows could be part of a dotted name.
+        for step in steps {
+            let .Select { field, optional: false, .. } = p.nodes[step.node].kind else { break }
+            let last = names.len() - 1
+            if names[last].len() + 1 + field.len() > env.longest { break }
+            charge(mut m, text_cost(names[last].len() + 1 + field.len()), at)?
+            names.push("${names[last]}.$field")
+        }
+    }
+    for i in 0..names.len() {
+        let used = names.len() - 1 - i
+        if !absolute { charge(mut m, lookup_cost(env.prefixes, names[used]), at)? }
+        if resolve_binding(env, names[used], absolute) is .Some(found) { return (.Binding(found), used) }
+    }
+    if is_type_name(name) { return (.Type(name.clone()), 0) }
+    if name == "optional_type" && is_on(p.libraries, .Optionals) { return (.Type(name.clone()), 0) }
+    for known in ["google.protobuf.Duration", "google.protobuf.Timestamp", "net.IP", "net.CIDR"] {
+        if known.starts_with("net.") && !is_on(p.libraries, .Network) { continue }
+        if !absolute {
+            for prefix in env.prefixes {
+                if !known.starts_with(prefix) { continue }
+                let rest = known[prefix.len()..known.len()]
+                if type_path(p, name, steps, rest) is .Some(used) { return (.Type(known.clone()), used) }
+            }
+        }
+        if type_path(p, name, steps, known) is .Some(used) { return (.Type(known.clone()), used) }
+    }
+    fail Error { kind: .UndeclaredReference, at: .Some(at), detail: "undeclared reference to '$name'" }
+}
+
+/// How many of `steps` it takes for `name` and the fields after it to spell the dotted `known`.
+priv fn type_path(p: Program, name: str, steps: [Step], known: str) -> Option<u64> {
+    let path = name.clone()
+    let used: u64 = 0
+    while path.len() < known.len() {
+        if used >= steps.len() { return .None }
+        let .Select { field, optional: false, .. } = p.nodes[steps[used].node].kind else { return .None }
+        if field.len() > known.len() { return .None }
+        path.push(".")
+        path.push(field)
+        used += 1
+    }
+    if path == known { .Some(used) } else { .None }
+}
+
+/// Walks `steps` from `root` and applies `action`. Returns what the action costs along with its
+/// result, having refused beforehand if that is more than `left`.
+priv fn finish_place(p: Program, root: Value, steps: [Step], action: Action, left: u64, at: Position) -> (Value, u64) fails { Error } {
+    let wrapped = false
+    let target = walk_steps(p, root, steps, mut wrapped)? ?? return match action {
+        .Take => (no_value(), 1)
+        .HasField(_) => (.Bool(false), 1)
+        _ => fail placed(Fault { kind: .NoSuchOverload, detail: "expected a value but found an optional" }, at)
+    }
+    if wrapped {
+        match action {
+            .Take | .HasField(_) => ()
+            _ => fail placed(Fault { kind: .NoSuchOverload, detail: "expected a value but found an optional" }, at)
+        }
+    }
+    match action {
+        .Take => {
+            let cost = cost_of(target, left, READ_DEPTH)
+            if cost == TOO_DEEP {
+                fail Error { kind: .ValueTooDeep, at: .Some(at), detail: "value nests too deeply" }
+            }
+            if cost > left { fail cost_exceeded(at) }
+            if wrapped { (some_value(target.to_owned()), cost + 1) } else { (target.to_owned(), cost) }
+        }
+        .HasField(field) => {
+            let holder: view Value = target
+            if !wrapped && target is .Optional(_) { holder = held_value(target) ?? return (.Bool(false), 1) }
+            let .Map(map) = holder else { fail placed(no_overload("has", [type_only(target)]), at) }
+            (.Bool(map.contains(.String(field.clone()))), 1)
+        }
+        .Size => match count_items(target) {
+            .Some(n) => {
+                // Only a string has to be read through to be counted.
+                let cost = if target is .String(s) { 1 + text_cost(s.len()) } else { 1 }
+                (.Int(n.to_i64()), cost)
+            }
+            .None => fail placed(no_overload("size", [type_only(target)]), at)
+        }
+        .Contains(needle) => match target {
+            .Map(map) => (.Bool(map.contains(needle)), 1)
+            .List(items) => {
+                // Comparing with one element never reads more than the needle's size.
+                let each = cost_of(needle, left, std.u64.MAX)
+                if items.len() > 0 && each > left / items.len() { fail cost_exceeded(at) }
+                let found = for item in items { if item.equals(needle) { break true } } else { false }
+                (.Bool(found), 1 + each * items.len())
+            }
+            _ => fail placed(no_overload("in", [type_only(needle), type_only(target)]), at)
+        }
+    }
+}
+
+/// A small value of the same type, for an error that only names types.
+priv fn type_only(v: Value) -> Value {
+    match v {
+        .String(_) => .String("")
+        .Bytes(_) => .Bytes([])
+        .List(_) => .List([])
+        .Map(_) => .Map(MapValue { entries: [] })
+        .Optional(_) => no_value()
+        other => other.clone()
+    }
+}
+
+/// Follows `steps` from `root`. The first optional step, or a step on an optional value, makes the
+/// result optional: `wrapped` is set, and an absent field or element gives `.None`. Only one
+/// level is opened: a step on an optional inside an optional is an error.
+priv fn walk_steps(p: Program, root: Value, steps: [Step], mut wrapped: bool) -> Option<view Value> from { root } fails { Error } {
+    let current: view Value = root
+    for i in 0..steps.len() {
+        if !wrapped && current is .Optional(_) {
+            wrapped = true
+            current = held_value(current) ?? return .None
+        }
+        let at = p.nodes[steps[i].node].at
+        let found = match p.nodes[steps[i].node].kind {
+            .Select { field, optional, .. } => {
+                wrapped = wrapped || optional
+                select_field(current, field, at)?
+            }
+            .Index { optional, .. } => {
+                wrapped = wrapped || optional
+                index_value(current, steps[i].key, at)?
+            }
+            _ => Option<view Value>.None
+        }
+        if found is .Some(next) {
+            current = next
+        } else if wrapped {
+            return .None
+        } else {
+            fail placed(missing(p.nodes[steps[i].node].kind, current), at)
+        }
+    }
+    .Some(current)
+}
+
+/// The error for a field or element that isn't there.
+priv fn missing(step: NodeKind, v: Value) -> Fault {
+    if v is .List(_) { return Fault { kind: .IndexOutOfBounds, detail: "list index is out of bounds" } }
+    // A computed key stays out of the message: it may be a bound value.
+    let detail = if step is .Select { field, .. } { "no such key: '$field'" } else { "no such key" }
+    Fault { kind: .NoSuchKey, detail }
+}
+
+priv fn select_field(v: Value, field: str, at: Position) -> Option<view Value> from { v } fails { Error } {
+    match v {
+        .Map(map) => {
+            let i = find_key(map, .String(field.clone()))
+            if i < map.entries.len() { .Some(map.entries[i].value) } else { .None }
+        }
+        _ => fail placed(Fault { kind: .NoSuchOverload, detail: "cannot select '$field' from ${type_name(v)}" }, at)
+    }
+}
+
+priv fn index_value(v: Value, key: Value, at: Position) -> Option<view Value> from { v } fails { Error } {
+    match v {
+        .Map(map) => {
+            if !is_key(key) && !(key is .Double(_)) { fail placed(no_overload("[]", [type_only(v), type_only(key)]), at) }
+            let i = find_key(map, key)
+            if i < map.entries.len() { .Some(map.entries[i].value) } else { .None }
+        }
+        .List(items) => {
+            let i = match key {
+                .Int(n) => if n < 0 { std.u64.MAX } else { n.to_u64() }
+                .Uint(n) => n
+                .Double(d) => {
+                    if d.trunc() != d { fail placed(Fault { kind: .InvalidArgument, detail: "list index is not a whole number" }, at) }
+                    if d >= 0.0 && d < TWO_63 { d.to_u64() } else { std.u64.MAX }
+                }
+                _ => fail placed(no_overload("[]", [type_only(v), type_only(key)]), at)
+            }
+            if i < items.len() { .Some(items[i]) } else { .None }
+        }
+        _ => fail placed(no_overload("[]", [type_only(v), type_only(key)]), at)
+    }
+}

@@ -1,0 +1,483 @@
+/// The static type checker: a walk over the parsed tree that gives every part a type before anything
+/// runs, following the CEL spec and cel-go's checker.
+///
+/// It also settles what each name means, so that evaluating can't read it differently.
+namespace cel
+
+priv struct Checker {
+    types: Types
+    /// The types of the macro variables in scope; `NodeKind.Local` indexes this.
+    scopes: Vec<u64>
+    /// Names that turned out to be variables or types, by the node they end at.
+    settled: Vec<(u64, NodeKind)>
+}
+
+/// Refuses `p` unless its names are declared and its functions take what they are given. Settles its
+/// names and gives the type of its result.
+priv fn check_program(mut p: Program, d: Declarations) -> Type fails { Error } {
+    let c = Checker { types: new_types(p.limits.max_check_cost), scopes: [], settled: [] }
+    let found = check_node(p, d, mut c, p.root)?
+    let result = try { substitute(mut c.types, found, true, 0)? } catch { f => fail placed(move f, p.nodes[p.root].at) }
+    for change in move c.settled {
+        let (node, kind) = move change
+        p.nodes[node].kind = move kind
+    }
+    export_type(c.types, result, MAX_TYPE_DEPTH + 1)
+}
+
+priv fn mismatch(c: Checker, what: str, args: [u64], at: Position) -> Error {
+    let types: Vec<str> = [show_type(c, a) for a in args]
+    Error { kind: .NoSuchOverload, at: .Some(at), detail: "no such overload: $what(${std.text.join(types, ", ")})" }
+}
+
+/// A type for an error message, with only its outer levels written out.
+priv fn show_type(c: Checker, id: u64) -> str { export_type(c.types, id, 4).text() }
+
+/// Whether `id` fits `to`. What this learns about type variables is kept.
+priv fn fits(mut c: Checker, id: u64, to: u64, at: Position) -> bool fails { Error } {
+    c.types.undo.clear()
+    let ok = try { assign(mut c.types, id, to, 0)? } catch { f => fail placed(move f, at) }
+    if !ok { roll_back(mut c.types, 0) }
+    ok
+}
+
+priv fn expect_bool(mut c: Checker, id: u64, what: str, at: Position) -> () fails { Error } {
+    if !fits(mut c, id, BOOL, at)? { fail mismatch(c, what, [id], at) }
+}
+
+/// What `id` stands for, seen from the outside.
+priv fn shape_of(mut c: Checker, id: u64, at: Position) -> Shape fails { Error } {
+    let found = try { resolve(mut c.types, id)? } catch { f => fail placed(move f, at) }
+    c.types.nodes[found]
+}
+
+/// The type of a call to something with these overloads.
+priv fn check_overloads(mut c: Checker, overloads: [Overload], args: [u64], what: str, at: Position) -> u64 fails { Error } {
+    let found = try { call_type(mut c.types, overloads, args)? } catch { f => fail placed(move f, at) }
+    found ?? fail mismatch(c, what, args, at)
+}
+
+/// Recurses for every level of nesting, as `eval_node` does, so its frame has to stay small too.
+priv fn check_node(p: Program, d: Declarations, mut c: Checker, id: u64) -> u64 fails { Error } {
+    let at = p.nodes[id].at
+    try { pay(mut c.types, 0)? } catch { f => fail placed(move f, at) }
+    match p.nodes[id].kind {
+        .Literal(v) => literal_type(v)
+        .Name { .. } | .Variable(_) | .Local(_) | .Select { .. } | .Index { .. } => check_place(p, d, mut c, id)?
+        .Has { operand, field } => {
+            let holder = check_node(p, d, mut c, operand)?
+            let _ = check_field(mut c, holder, field, false, at)?
+            BOOL
+        }
+        .In { needle, haystack } => check_call(p, d, mut c, in_overloads(), [needle, haystack], "in", at)?
+        .Negate { operand, .. } => check_call(p, d, mut c, negate_overloads(), [operand], "-", at)?
+        .Not { operand, .. } => check_conditions(p, d, mut c, [operand], "!", at)?
+        .And(terms) => check_conditions(p, d, mut c, terms, "&&", at)?
+        .Or(terms) => check_conditions(p, d, mut c, terms, "||", at)?
+        .Conditional { condition, yes, no } => check_call(p, d, mut c, conditional_overloads(), [condition, yes, no], "?:", at)?
+        .Call { function, args } => check_function(p, d, mut c, function, args, at)?
+        .UnknownCall(name) => fail Error { kind: .UnknownFunction, at: .Some(at), detail: "unknown function: $name" }
+        .List { items, optional } => check_list(p, d, mut c, items, optional)?
+        .Map { entries, optional } => check_map(p, d, mut c, entries, optional)?
+        .MapOptional { operand, body, flat } => check_map_optional(p, d, mut c, operand, body, flat, at)?
+        .Bind { value, body } => {
+            let bound = check_node(p, d, mut c, value)?
+            check_body(p, d, mut c, body, bound, .None)?
+        }
+        .Fold { .. } => check_fold(p, d, mut c, id, at)?
+    }
+}
+
+priv fn literal_type(v: Value) -> u64 {
+    match v {
+        .Null => NULL
+        .Bool(_) => BOOL
+        .Int(_) => INT
+        .Uint(_) => UINT
+        .Double(_) => DOUBLE
+        .String(_) => STRING
+        .Bytes(_) => BYTES
+        // The parser makes no others.
+        _ => DYN
+    }
+}
+
+@inline(never)
+priv fn check_all(p: Program, d: Declarations, mut c: Checker, nodes: [u64]) -> Vec<u64> fails { Error } {
+    let out: Vec<u64> = []
+    for n in nodes { out.push(check_node(p, d, mut c, n)?) }
+    out
+}
+
+@inline(never)
+priv fn check_call(p: Program, d: Declarations, mut c: Checker, overloads: [Overload], args: [u64], what: str, at: Position) -> u64 fails { Error } {
+    let types = check_all(p, d, mut c, args)?
+    check_overloads(mut c, overloads, types, what, at)?
+}
+
+/// Terms that must all be bools.
+@inline(never)
+priv fn check_conditions(p: Program, d: Declarations, mut c: Checker, terms: [u64], what: str, at: Position) -> u64 fails { Error } {
+    for term in terms {
+        let found = check_node(p, d, mut c, term)?
+        expect_bool(mut c, found, what, at)?
+    }
+    BOOL
+}
+
+@inline(never)
+priv fn check_function(p: Program, d: Declarations, mut c: Checker, f: Builtin, args: [u64], at: Position) -> u64 fails { Error } {
+    let types = check_all(p, d, mut c, args)?
+    if f is .Custom(id) { return check_custom(p.functions, mut c, id, types, at)? }
+    if f is .Library(g) && (g is .Least | .Greatest) && types.len() > 2 {
+        // As many numbers as you like, of one type or of several.
+        let element: Option<u64> = .None
+        for t in types { element = .Some(add_element(mut c, element, t, at)?) }
+        let list = add_type(mut c.types, .List(element ?? DYN))
+        let found = try { call_type(mut c.types, overloads_of(f), [list])? } catch { fault => fail placed(move fault, at) }
+        return found ?? fail mismatch(c, builtin_name(f), types, at)
+    }
+    check_overloads(mut c, overloads_of(f), types, builtin_name(f), at)?
+}
+
+/// Whether a value of the static type `s` has the type `wanted` when it runs.
+@derive(Copy, Eq, Show)
+priv enum Fit { Never, Maybe, Always }
+
+priv fn runtime_fit(s: Shape, wanted: ValueType) -> Fit {
+    if wanted is .Any { return .Always }
+    let same = match s {
+        .Dyn | .Var(_) | .Named(_, _, _) => return .Maybe
+        .Null => wanted is .Null
+        .Bool => wanted is .Bool
+        .Int => wanted is .Int
+        .Uint => wanted is .Uint
+        .Double => wanted is .Double
+        .String => wanted is .String
+        .Bytes => wanted is .Bytes
+        .Timestamp => wanted is .Timestamp
+        .Duration => wanted is .Duration
+        .Ip => wanted is .Ip
+        .Cidr => wanted is .Cidr
+        .List(_) => wanted is .List
+        .Map(_, _) => wanted is .Map
+        .Optional(_) => wanted is .Optional
+        .TypeOf(_) => wanted is .Type
+    }
+    if same { .Always } else { .Never }
+}
+
+/// A call to a function of the caller's. `call_custom` runs the first one whose `parameters` fit the
+/// values, so the checker goes through them in the same order and stops where that one is certain.
+@inline(never)
+priv fn check_custom(functions: [Function], mut c: Checker, id: u64, args: [u64], at: Position) -> u64 fails { Error } {
+    let name = functions[id].name.clone()
+    let found: Option<u64> = .None
+    for i in id..functions.len() {
+        let f = functions[i]
+        try { pay(mut c.types, 0)? } catch { fault => fail placed(move fault, at) }
+        if f.name != name || f.style != functions[id].style || f.parameters.len() != args.len() { continue }
+        let fit = Fit.Always
+        for k in 0..args.len() {
+            match runtime_fit(shape_of(mut c, args[k], at)?, f.parameters[k]) {
+                .Never => { fit = .Never }
+                .Maybe => { if fit is .Always { fit = .Maybe } }
+                .Always => ()
+            }
+        }
+        if fit is .Never { continue }
+        let next = try { custom_type(mut c.types, f, args)? } catch { fault => fail placed(move fault, at) }
+        // It may well be called, with arguments that its signature doesn't take.
+        let .Some(result) = next else { fail mismatch(c, name, args, at) }
+        found = try { merge_results(mut c.types, found, result)? } catch { fault => fail placed(move fault, at) }
+        if fit is .Always { break }
+    }
+    found ?? fail mismatch(c, name, args, at)
+}
+
+priv fn custom_type(mut t: Types, f: Function, args: [u64]) -> Option<u64> fails { Fault } {
+    t.fresh_from = t.bindings.len()
+    let names: Vec<str> = []
+    let parameters: Vec<u64> = []
+    if f.signature is .Some(s) {
+        for wanted in s.parameters { parameters.push(import_type(mut t, wanted, mut names, 0)?) }
+        let result = import_type(mut t, s.result, mut names, 0)?
+        return try_overload(mut t, args, parameters, result)?
+    }
+    for wanted in f.parameters { parameters.push(import_type(mut t, loosest_type(wanted), mut names, 0)?) }
+    let result = import_type(mut t, loosest_type(f.result), mut names, 0)?
+    try_overload(mut t, args, parameters, result)?
+}
+
+/// The type of a list of `next` after elements of type `before`.
+priv fn add_element(mut c: Checker, before: Option<u64>, next: u64, at: Position) -> u64 fails { Error } {
+    try { join_element(mut c.types, before, next)? } catch { f => fail placed(move f, at) }
+}
+
+/// The type held by an item written with a `?`.
+priv fn check_optional_item(mut c: Checker, id: u64, at: Position) -> u64 fails { Error } {
+    match shape_of(mut c, id, at)? {
+        .Optional(held) => held
+        .Dyn => DYN
+        .Var(_) => {
+            let _ = fits(mut c, id, DYN, at)?
+            DYN
+        }
+        _ => fail mismatch(c, "?", [id], at)
+    }
+}
+
+@inline(never)
+priv fn check_list(p: Program, d: Declarations, mut c: Checker, items: [u64], optional: [u64]) -> u64 fails { Error } {
+    let element: Option<u64> = .None
+    let next: u64 = 0
+    for i in 0..items.len() {
+        let at = p.nodes[items[i]].at
+        let found = check_node(p, d, mut c, items[i])?
+        if is_optional(optional, mut next, i) { found = check_optional_item(mut c, found, at)? }
+        element = .Some(add_element(mut c, element, found, at)?)
+    }
+    let known = element ?? new_variable(mut c.types)
+    add_type(mut c.types, .List(known))
+}
+
+@inline(never)
+priv fn check_map(p: Program, d: Declarations, mut c: Checker, entries: [(u64, u64)], optional: [u64]) -> u64 fails { Error } {
+    let key: Option<u64> = .None
+    let value: Option<u64> = .None
+    let next: u64 = 0
+    for i in 0..entries.len() {
+        let key_at = p.nodes[entries[i].0].at
+        let found = check_node(p, d, mut c, entries[i].0)?
+        if !can_be_key(shape_of(mut c, found, key_at)?) {
+            fail Error { kind: .InvalidKey, at: .Some(key_at), detail: "unsupported map key type: ${show_type(c, found)}" }
+        }
+        key = .Some(add_element(mut c, key, found, key_at)?)
+        let value_at = p.nodes[entries[i].1].at
+        let held = check_node(p, d, mut c, entries[i].1)?
+        if is_optional(optional, mut next, i) { held = check_optional_item(mut c, held, value_at)? }
+        value = .Some(add_element(mut c, value, held, value_at)?)
+    }
+    let known_key = key ?? new_variable(mut c.types)
+    let known_value = value ?? new_variable(mut c.types)
+    add_type(mut c.types, .Map(known_key, known_value))
+}
+
+priv fn can_be_key(s: Shape) -> bool { s is .Bool | .Int | .Uint | .String | .Dyn | .Var(_) }
+
+/// `body` with one or two more variables in scope.
+priv fn check_body(p: Program, d: Declarations, mut c: Checker, body: u64, first: u64, second: Option<u64>) -> u64 fails { Error } {
+    let outer = c.scopes.len()
+    c.scopes.push(first)
+    if second is .Some(s) { c.scopes.push(s) }
+    let found = check_node(p, d, mut c, body)?
+    c.scopes.truncate(outer)
+    found
+}
+
+/// `optMap` and `optFlatMap`.
+@inline(never)
+priv fn check_map_optional(p: Program, d: Declarations, mut c: Checker, operand: u64, body: u64, flat: bool, at: Position) -> u64 fails { Error } {
+    let what = if flat { "optFlatMap" } else { "optMap" }
+    let holder = check_node(p, d, mut c, operand)?
+    let held = check_overloads(mut c, overloads_of(.Library(.GetValue)), [holder], what, at)?
+    let made = check_body(p, d, mut c, body, held, .None)?
+    let none = check_overloads(mut c, overloads_of(.Library(.OptionalNone)), [], what, at)?
+    if flat { return check_overloads(mut c, conditional_overloads(), [BOOL, made, none], "optFlatMap result", at)? }
+    add_type(mut c.types, .Optional(made))
+}
+
+/// The types of the variables of a macro over `range`: the element or key, or the index or key and then
+/// the value.
+priv fn range_types(mut c: Checker, range: u64, pairs: bool, what: str, at: Position) -> (u64, Option<u64>) fails { Error } {
+    match shape_of(mut c, range, at)? {
+        .List(element) => if pairs { (INT, .Some(element)) } else { (element, .None) }
+        .Map(key, value) => (key, if pairs { .Some(value) } else { .None })
+        .Dyn | .Var(_) => {
+            // Nothing is in an empty list, so its elements may as well be lists.
+            let _ = fits(mut c, range, DYN, at)?
+            (DYN, if pairs { .Some(DYN) } else { .None })
+        }
+        _ => fail mismatch(c, what, [range], at)
+    }
+}
+
+@inline(never)
+priv fn check_fold(p: Program, d: Declarations, mut c: Checker, id: u64, at: Position) -> u64 fails { Error } {
+    let .Fold { kind, pairs, range, filter, body } = p.nodes[id].kind else { return DYN }
+    let what = macro_name(kind, pairs)
+    let over = check_node(p, d, mut c, range)?
+    let (first, second) = range_types(mut c, over, pairs, what, at)?
+    if filter is .Some(condition) {
+        let found = check_body(p, d, mut c, condition, first, second)?
+        expect_bool(mut c, found, "$what condition", at)?
+    }
+    let found = check_body(p, d, mut c, body, first, second)?
+    match kind {
+        .All | .Exists | .ExistsOne => {
+            expect_bool(mut c, found, "$what condition", at)?
+            BOOL
+        }
+        .Filter => {
+            expect_bool(mut c, found, "$what condition", at)?
+            add_type(mut c.types, .List(first))
+        }
+        .Map => add_type(mut c.types, .List(found))
+        .SortBy => {
+            let keys = add_type(mut c.types, .List(found))
+            check_overloads(mut c, sort_by_overloads(), [over, keys], what, at)?
+        }
+        .TransformMap => add_type(mut c.types, .Map(first, found))
+        .TransformMapEntry => {
+            let (key, value) = (new_variable(mut c.types), new_variable(mut c.types))
+            let made = add_type(mut c.types, .Map(key, value))
+            if shape_of(mut c, found, at)? is .Dyn { return add_type(mut c.types, .Map(DYN, DYN)) }
+            if !fits(mut c, found, made, at)? { fail mismatch(c, "$what result", [found], at) }
+            made
+        }
+    }
+}
+
+/// The type of `holder.field`. A step on an optional gives an optional, as does `optional`.
+priv fn check_field(mut c: Checker, holder: u64, field: str, optional: bool, at: Position) -> u64 fails { Error } {
+    let shape = shape_of(mut c, holder, at)?
+    let wrapped = optional
+    let inner = holder
+    if shape is .Optional(held) {
+        wrapped = true
+        inner = held
+        shape = shape_of(mut c, held, at)?
+    }
+    let found = match shape {
+        .Map(_, value) => value
+        .Dyn => DYN
+        .Var(_) => {
+            let _ = fits(mut c, inner, DYN, at)?
+            DYN
+        }
+        _ => fail Error { kind: .NoSuchOverload, at: .Some(at), detail: "cannot select '$field' from ${show_type(c, holder)}" }
+    }
+    if wrapped { add_type(mut c.types, .Optional(found)) } else { found }
+}
+
+/// The type of `holder[index]`.
+priv fn check_index(mut c: Checker, holder: u64, index: u64, optional: bool, at: Position) -> u64 fails { Error } {
+    let out = check_overloads(mut c, index_overloads(optional), [holder, index], "[]", at)?
+    let held = holder
+    if shape_of(mut c, held, at)? is .Optional(inner) { held = inner }
+    if shape_of(mut c, held, at)? is .Map(_, _) {
+        // A double finds the integer that it equals, but nothing else can be looked up.
+        let key = shape_of(mut c, index, at)?
+        if !can_be_key(key) && !(key is .Double) { fail mismatch(c, "[]", [holder, index], at) }
+    }
+    out
+}
+
+/// A chain such as `a.b[i].c`: finds how much of it is a name, then goes through the rest.
+@inline(never)
+priv fn check_place(p: Program, d: Declarations, mut c: Checker, id: u64) -> u64 fails { Error } {
+    // The selections and indexes from the outside in.
+    let steps: Vec<u64> = []
+    let base = id
+    while true {
+        match p.nodes[base].kind {
+            .Select { operand, .. } | .Index { operand, .. } => {
+                try { pay(mut c.types, 0)? } catch { f => fail placed(move f, p.nodes[base].at) }
+                steps.push(base)
+                base = operand
+            }
+            _ => break
+        }
+    }
+    steps.reverse()
+    let used: u64 = 0
+    let found = match p.nodes[base].kind {
+        .Local(slot) => c.scopes[slot]
+        .Name { name, absolute } => {
+            let (type_id, count) = check_name(p, d, mut c, name, absolute, base, steps)?
+            used = count
+            type_id
+        }
+        _ => check_node(p, d, mut c, base)?
+    }
+    for i in used..steps.len() {
+        let at = p.nodes[steps[i]].at
+        match p.nodes[steps[i]].kind {
+            .Select { field, optional, .. } => { found = check_field(mut c, found, field, optional, at)? }
+            .Index { index, optional, .. } => {
+                let key = check_node(p, d, mut c, index)?
+                found = check_index(mut c, found, key, optional, at)?
+            }
+            _ => ()
+        }
+    }
+    found
+}
+
+/// The type of the variable or type that `name` and the fields after it spell, and how many of those
+/// fields belong to it. The longest one wins, and for each length the innermost scope.
+@inline(never)
+priv fn check_name(p: Program, d: Declarations, mut c: Checker, name: str, absolute: bool, base: u64, steps: [u64]) -> (u64, u64) fails { Error } {
+    let at = p.nodes[base].at
+    let longest = std.num.max(d.longest, LONGEST_TYPE_NAME)
+    let names: Vec<str> = [name.clone()]
+    for step in steps {
+        let .Select { field, optional: false, .. } = p.nodes[step].kind else { break }
+        let last = names.len() - 1
+        if names[last].len() + 1 + field.len() > longest { break }
+        pay_for(mut c, text_cost(names[last].len() + 1 + field.len()), at)?
+        names.push("${names[last]}.$field")
+    }
+    for i in 0..names.len() {
+        let used = names.len() - 1 - i
+        if names[used].len() > longest { continue }
+        let scopes = if absolute { 0 } else { d.prefixes.len() }
+        pay_for(mut c, 1 + text_cost(names[used].len()) + lookup_cost(d.prefixes.view_of()[0..scopes], names[used]), at)?
+        for s in 0..scopes + 1 {
+            let full = if s < scopes { "${d.prefixes[s]}${names[used]}" } else { names[used].clone() }
+            let node = if used == 0 { base } else { steps[used - 1] }
+            if find_named(d.variables, full) is .Some(v) {
+                let ignored: Vec<str> = []
+                let found = try { import_type(mut c.types, d.variables[v].value, mut ignored, 0)? } catch { f => fail placed(move f, at) }
+                c.settled.push((node, .Variable(move full)))
+                return (found, used)
+            }
+            if named_type(mut c.types, full, p.libraries) is .Some(t) {
+                c.settled.push((node, .Literal(.Type(move full))))
+                return (add_type(mut c.types, .TypeOf(t)), used)
+            }
+        }
+    }
+    fail Error { kind: .UndeclaredReference, at: .Some(at), detail: "undeclared reference to '$name'" }
+}
+
+priv fn pay_for(mut c: Checker, cost: u64, at: Position) -> () fails { Error } {
+    if c.types.left < cost { c.types.left = 0 } else { c.types.left -= cost }
+    try { pay(mut c.types, 0)? } catch { f => fail placed(move f, at) }
+}
+
+/// The length of `google.protobuf.Timestamp`.
+priv const LONGEST_TYPE_NAME: u64 = 25
+
+/// The type that an identifier such as `int` names.
+priv fn named_type(mut t: Types, name: str, libraries: [Library]) -> Option<u64> {
+    let id = match name {
+        "bool" => BOOL
+        "int" => INT
+        "uint" => UINT
+        "double" => DOUBLE
+        "string" => STRING
+        "bytes" => BYTES
+        "null_type" => NULL
+        "google.protobuf.Timestamp" => TIMESTAMP
+        "google.protobuf.Duration" => DURATION
+        "list" => add_type(mut t, .List(DYN))
+        "map" => add_type(mut t, .Map(DYN, DYN))
+        "type" => add_type(mut t, .TypeOf(DYN))
+        "optional_type" if is_on(libraries, .Optionals) => add_type(mut t, .Optional(DYN))
+        "net.IP" if is_on(libraries, .Network) => IP
+        "net.CIDR" if is_on(libraries, .Network) => CIDR
+        _ => return .None
+    }
+    .Some(id)
+}

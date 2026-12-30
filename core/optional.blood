@@ -1,0 +1,89 @@
+/// The optionals library: values that may be absent.
+namespace cel
+
+/// A CEL value that may be absent. It can hold any value, `null` and other optionals included.
+@derive(Eq, Show)
+pub struct OptionalValue {
+    /// Empty or one value.
+    priv held: Vec<Value>
+}
+
+/// An optional that holds `v`.
+pub fn OptionalValue.some(move v: Value) -> OptionalValue { OptionalValue { held: [move v] } }
+
+/// An optional that holds nothing.
+pub fn OptionalValue.none() -> OptionalValue { OptionalValue { held: [] } }
+
+/// The value `o` holds.
+pub fn OptionalValue.get_view(o: OptionalValue) -> Option<view Value> {
+    if o.held.len() > 0 { .Some(o.held[0]) } else { .None }
+}
+
+priv fn some_value(move v: Value) -> Value { .Optional(OptionalValue.some(move v)) }
+
+priv fn no_value() -> Value { .Optional(OptionalValue.none()) }
+
+priv fn optional_call(f: LibraryFn, move args: Vec<Value>, mut left: u64) -> Value fails { Fault } {
+    let what = library_name(f)
+    if f is .OptionalNone && args.len() == 0 { return no_value() }
+    if f is .HasValue && args.len() == 2 && args[0] is .Optional(o) {
+        spend(mut left, cost_of(args[1], left, std.u64.MAX))?
+        return .Bool(o.held.len() > 0 && o.held[0].equals(args[1]))
+    }
+    if args.len() != 1 || f is .OptionalNone { fail no_overload(what, args) }
+    match f {
+        .OptionalOf => some_value(args.pop() ?? .Null)
+        .OfNonZeroValue => if is_zero(args[0]) { no_value() } else { some_value(args.pop() ?? .Null) }
+        .HasValue if args[0] is .Optional(_) => .Bool(held_value(args[0]) is .Some(_))
+        .GetValue if args[0] is .Optional(_) => take_optional(args.pop() ?? .Null) ?? fail Fault {
+            kind: .InvalidArgument, detail: "value: the optional is empty"
+        }
+        .First | .Last if args[0] is .List(_) => {
+            let .List(items) = args[0] else { return .Null }
+            if items.len() == 0 { return no_value() }
+            some_value(items[if f is .First { 0 } else { items.len() - 1 }].clone())
+        }
+        .Unwrap if args[0] is .List(_) => {
+            let .List(items) = args.pop() ?? .Null else { return .Null }
+            spend(mut left, items.len())?
+            let out: Vec<Value> = []
+            for item in move items {
+                if !(item is .Optional(_)) { fail no_overload("$what element", [type_only(item)]) }
+                if take_optional(move item) is .Some(v) { out.push(move v) }
+            }
+            .List(move out)
+        }
+        _ => fail no_overload(what, args)
+    }
+}
+
+/// What an optional holds, without taking it out.
+priv fn held_value(v: Value) -> Option<view Value> from { v } {
+    match v { .Optional(o) if o.held.len() > 0 => .Some(o.held[0]), _ => .None }
+}
+
+/// What an optional holds.
+priv fn take_optional(move v: Value) -> Option<Value> {
+    let .Optional(o) = move v else { return .None }
+    let held = move o.held
+    match try held.pop() { .Ok(inner) => .Some(move inner), .Err(_) => .None }
+}
+
+/// Whether `optional.ofNonZeroValue` treats `v` as absent.
+priv fn is_zero(v: Value) -> bool {
+    match v {
+        .Null => true
+        .Bool(b) => !b
+        .Int(n) => n == 0
+        .Uint(n) => n == 0
+        .Double(d) => d == 0.0
+        .String(s) => s.len() == 0
+        .Bytes(b) => b.len() == 0
+        .List(items) => items.len() == 0
+        .Map(m) => m.entries.len() == 0
+        .Duration(d) => d.whole_seconds() == 0 && d.subsec_nanos() == 0
+        // Go's zero time, 0001-01-01T00:00:00Z.
+        .Timestamp(t) => t.unix_seconds() == -62135596800 && t.subsec_nanos() == 0
+        _ => false
+    }
+}

@@ -1,0 +1,569 @@
+/// Tests for the static type checker.
+namespace cel
+
+priv fn sample_types() -> Vec<(str, Type)> {
+    [
+        ("x", .Int), ("u", .Uint), ("d", .Double), ("s", .String), ("b", .Bool), ("y", .Bytes), ("z", .Dyn), ("t", .Timestamp),
+        ("r", .Duration), ("l", Type.list(.Int)), ("w", Type.list(.String)), ("m", Type.map(.String, .Int)),
+        ("mm", Type.map(.String, Type.map(.String, .Double))), ("o", Type.optional(.Int)), ("a.b", .Int), ("a.b.c", .String),
+        ("ns.x", .String), ("ns.a.b", .Bool), ("address", .Ip), ("range", .Cidr),
+    ]
+}
+
+priv fn sample_declarations(container: str) -> Declarations fails { Error } {
+    let d = Declarations.new()
+    for v in sample_types() { d.declare(v.0, v.1.clone())? }
+    d.set_container(container)?
+    d
+}
+
+/// Values of the declared types. `z` has one that fits few things.
+priv fn sample_bindings() -> Env fails { Error } {
+    let env = Env.new()
+    env.bind("x", .Int(3))?
+    env.bind("u", .Uint(4))?
+    env.bind("d", .Double(1.5))?
+    env.bind("s", .String("ab 1é"))?
+    env.bind("b", .Bool(true))?
+    env.bind("y", eval_all("b'ab'")?)?
+    env.bind("z", .Null)?
+    env.bind("t", eval("timestamp('2024-02-29T01:02:03.004Z')", Env.new())?)?
+    env.bind("r", eval("duration('90m')", Env.new())?)?
+    env.bind("l", .List([.Int(3), .Int(1), .Int(3)]))?
+    env.bind("w", .List([.String("b"), .String("a")]))?
+    env.bind("m", Value.object([("a", .Int(1)), ("b", .Int(2))])?)?
+    env.bind("mm", Value.object([("a", Value.object([("b", .Double(2.5))])?)])?)?
+    env.bind("a.b", .Int(5))?
+    env.bind("a.b.c", .String("c"))?
+    env.bind("ns.x", .String("in ns"))?
+    env.bind("ns.a.b", .Bool(true))?
+    env.bind("o", eval_all("optional.of(6)")?)?
+    env.bind("address", eval_all("ip('10.0.0.1')")?)?
+    env.bind("range", eval_all("cidr('10.0.0.0/8')")?)?
+    env
+}
+
+priv fn eval_all(source: str) -> Value fails { Error } {
+    compile_with(source, Options { libraries: every_library() })?.eval(Env.new())?
+}
+
+priv fn checked(source: str, container: str) -> Program fails { Error } {
+    compile_with(source, Options { libraries: every_library(), declarations: .Some(sample_declarations(container)?) })?
+}
+
+priv fn type_text(p: Program) -> str { match p.result_type() { .Some(t) => t.text(), .None => "unchecked" } }
+
+/// The deduced type of `source` as text, or why it was refused.
+priv fn check_in(source: str, container: str) -> str {
+    try { type_text(checked(source, container)?) } catch { e => e.message() }
+}
+
+priv fn wrong_types(cases: [(str, str)]) -> str {
+    let out = ""
+    for c in cases {
+        let got = check_in(c.0, "")
+        if got != c.1 { out.push("${c.0} gave $got, not ${c.1}\n") }
+    }
+    out
+}
+
+test "without declarations nothing is checked" {
+    let p = compile("1 + 'a' == nope")?
+    assert p.result_type() is .None
+    assert (try { p.eval(Env.new())?; "ok" } catch { e => "${e.kind}" }) == "Kind.NoSuchOverload"
+}
+
+test "deduced types" {
+    assert wrong_types([
+        ("x + 1 > 2 && b", "bool"), ("null", "null_type"), ("[1, 2].map(i, string(i))", "list(string)"), ("m.a", "int"),
+        ("mm['a'].b", "double"), ("{'a': [t]}", "map(string, list(google.protobuf.Timestamp))"), ("z.a[0]", "dyn"),
+        ("t - t", "google.protobuf.Duration"), ("type(x)", "type(int)"), ("int", "type(int)"), ("type(type(x))", "type(type(int))"),
+        ("net.IP", "type(net.IP)"), ("cidr('10.0.0.0/8').ip()", "net.IP"), ("b ? 1 : z", "dyn"), ("[]", "list(dyn)"),
+        ("{}", "map(dyn, dyn)"), ("[] + [1]", "list(int)"), ("[[], [1]]", "list(list(int))"), ("[1, 'a']", "list(dyn)"),
+        ("[1, 'a'][0] + 1", "int"), ("[1, null]", "list(dyn)"), ("[t, null]", "list(google.protobuf.Timestamp)"),
+        ("math.greatest(1, 2)", "int"), ("math.greatest(1, 2u, 3)", "dyn"), ("math.least(l)", "int"), ("dyn(1) + 1", "int"),
+        ("cel.bind(e, [], e + [1])", "list(int)"), ("a.b", "int"), ("a.b.c", "string"), ("'%d'.format([1, 'a'])", "string"),
+    ]) == ""
+}
+
+test "deduced types of macros and optionals" {
+    assert wrong_types([
+        ("l.filter(i, i > 1)", "list(int)"), ("m.map(k, k)", "list(string)"), ("m.transformMap(k, v, v > 1)", "map(string, bool)"),
+        ("l.transformList(i, v, v > 1, string(v))", "list(string)"), ("m.transformMapEntry(k, v, {v: k})", "map(int, string)"),
+        ("w.sortBy(e, size(e))", "list(string)"), ("z.map(e, e)", "list(dyn)"), ("m.all(k, v, k.size() == v)", "bool"),
+        ("m.?a", "optional_type(int)"), ("m.?a.orValue(0)", "int"), ("mm.?a.b", "optional_type(double)"), ("l[?0]", "optional_type(int)"),
+        ("[?o, 1]", "list(int)"), ("{?'a': o}", "map(string, int)"), ("o.optMap(v, [v])", "optional_type(list(int))"),
+        ("o.optFlatMap(v, l[?v])", "optional_type(int)"), ("optional.none()", "optional_type(dyn)"), ("[optional.none(), o]", "list(optional_type(int))"),
+        ("has(m.a)", "bool"), ("has(z.a.b)", "bool"), ("l.map(l, l)", "list(int)"), ("l.exists(x, x == 1) && x == 1", "bool"),
+    ]) == ""
+}
+
+test "what is refused, and where" {
+    assert wrong_types([
+        ("1 +\n  'a'", "1:3: no such overload: +(int, string)"), ("nope", "1:1: undeclared reference to 'nope'"),
+        ("false && nope", "1:10: undeclared reference to 'nope'"), ("b || nope(1)", "1:6: unknown function: nope"),
+        ("s.nope()", "1:3: unknown function: nope"), ("x == 'a'", "1:3: no such overload: ==(int, string)"),
+        ("x == d", "1:3: no such overload: ==(int, double)"), ("b ? 1 : 'a'", "1:3: no such overload: ?:(bool, int, string)"),
+        ("x ? 1 : 2", "1:3: no such overload: ?:(int, int, int)"), ("!x", "1:1: no such overload: !(int)"), ("x && b", "1:3: no such overload: &&(int)"),
+        ("x.a", "1:3: cannot select 'a' from int"), ("has(x.a)", "1:1: cannot select 'a' from int"), ("m[1]", "1:2: no such overload: [](map(string, int), int)"),
+        ("{1.5: 1}", "1:2: unsupported map key type: double"), ("{null: 1}", "1:2: unsupported map key type: null_type"),
+        ("x.map(i, i)", "1:3: no such overload: map(int)"), ("l.all(i, i)", "1:3: no such overload: all condition(int)"),
+        ("l.filter(i, 1)", "1:3: no such overload: filter condition(int)"), ("[?1]", "1:3: no such overload: ?(int)"),
+        ("size(1)", "1:1: no such overload: size(int)"), ("size()", "1:1: no such overload: size()"), ("int(r)", "1:1: no such overload: int(google.protobuf.Duration)"),
+        ("[[1]].sort()", "1:7: no such overload: sort(list(list(int)))"), ("l.map(i, nope)", "1:10: undeclared reference to 'nope'"),
+        ("[[[[[1]]]]] + 1", "1:13: no such overload: +(list(list(list(list(...)))), int)"),
+    ]) == ""
+}
+
+test "names resolve in the container, once and for all" {
+    let env = sample_bindings()?
+    for c in [
+        ("x", "string", "'in ns'"), (".x", "int", "3"), ("a.b", "bool", "true"), (".a.b.c", "string", "'c'"), ("u", "uint", "4u"),
+        ("l.map(x, x)", "list(int)", "[3, 1, 3]"), ("l.map(i, .x + i)[0]", "int", "6"), ("l.map(a, a.b)", "1:12: cannot select 'b' from int", ""),
+    ] {
+        assert check_in(c.0, "ns") == c.1
+        // The bindings need no container: the program already has the full names.
+        if c.2 != "" { assert show(checked(c.0, "ns")?.eval(env)?) == c.2 }
+    }
+    assert check_in("type(t) == Timestamp", "google.protobuf") == "bool"
+    assert checked("type(t) == Timestamp", "google.protobuf")?.eval_bool(env)?
+    let p = checked("x + 1", "")?
+    let e = try { p.eval(Env.new())?; Error.new(.Syntax, "") } catch { e => e }
+    assert e.message() == "1:1: 'x' is declared but not bound"
+}
+
+test "declarations are validated" {
+    let d = Declarations.new()
+    for name in ["", "a.", "1a", "a b"] {
+        assert (try { d.declare(name, .Int)?; "ok" } catch { e => "${e.kind}" }) == "Kind.InvalidName"
+    }
+    for t in [Type.map(.Double, .Int), Type.list(.Parameter("T"))] {
+        assert (try { d.declare("a", t.clone())?; "ok" } catch { e => "${e.kind}" }) == "Kind.InvalidArgument"
+    }
+    let deep: Type = .Int
+    for _i in 0..150 { deep = Type.list(move deep) }
+    assert (try { d.declare("a", move deep)?; "ok" } catch { e => "${e.kind}" }) == "Kind.ValueTooDeep"
+    d.declare("a", .Int)?
+    d.declare("a", .String)?
+    d.set_container("c")?
+    assert (try { d.set_container("c..")?; "ok" } catch { e => "${e.kind}" }) == "Kind.InvalidName"
+    assert type_text(compile_with("a", Options { declarations: .Some(move d) })?) == "string"
+}
+
+priv fn first_of(args: [Value]) -> Result<Value, Error> { .Ok(if args[0] is .List(items) && items.len() > 0 { items[0].clone() } else { .Null }) }
+
+priv fn echo(args: [Value]) -> Result<Value, Error> { .Ok(args[0].clone()) }
+
+priv fn typed_functions() -> Vec<Function> {
+    let element: Type = .Parameter("T")
+    let pair: Type = .Named { name: "pair", parameters: [.Parameter("A"), .Parameter("B")] }
+    [
+        Function {
+            name: "head", parameters: [.List], result: .Any, run: first_of,
+            signature: .Some(Signature { parameters: [Type.list(element.clone())], result: element.clone() }),
+        },
+        Function {
+            name: "ns.both", parameters: [.Any, .Any], result: .Any, run: first_of,
+            signature: .Some(Signature { parameters: [.Parameter("A"), .Parameter("B")], result: move pair }),
+        },
+        Function { name: "loose", parameters: [.Any], result: .List, run: first_of },
+        Function { name: "kind", parameters: [.Int], result: .Int, run: echo },
+        Function { name: "kind", parameters: [.String], result: .String, run: echo },
+        Function { name: "twice", style: .Method, parameters: [.Int], result: .Int, run: echo },
+    ]
+}
+
+priv fn check_typed(source: str, container: str, limits: Limits) -> str {
+    try {
+        let declarations = sample_declarations(container)?
+        type_text(compile_with(source, Options { limits, functions: typed_functions(), declarations: .Some(move declarations) })?)
+    } catch { e => e.message() }
+}
+
+test "the caller's functions have types" {
+    for c in [
+        ("head([1])", "int"), ("head([[s]])[0]", "string"), ("head(z)", "dyn"), ("head(1)", "1:1: no such overload: head(int)"), ("loose(1)", "list(dyn)"),
+        ("kind(1)", "int"), ("kind('a')", "string"), ("kind(z)", "dyn"), ("kind(1.5)", "1:1: no such overload: kind(double)"),
+        ("x.twice()", "int"), ("s.twice()", "1:3: no such overload: twice(string)"), ("kind(1, 2)", "1:1: no such overload: kind(int, int)"),
+        ("ns.both(1, [s])", "pair(int, list(string))"), ("ns.both(1, 2) == ns.both(1, s)", "1:15: no such overload: ==(pair(int, int), pair(int, string))"),
+    ] {
+        assert "${c.0}: ${check_typed(c.0, "", Limits {})}" == "${c.0}: ${c.1}"
+    }
+    assert check_typed("both(1, 2)", "ns.deeper", Limits {}) == "pair(int, int)"
+    assert check_typed(".both(1, 2)", "ns", Limits {}) == "1:1: unknown function: both"
+    let wrong_shape = Function {
+        name: "f", parameters: [.List], result: .Any, run: first_of,
+        signature: .Some(Signature { parameters: [.Int], result: .Dyn }),
+    }
+    assert (try { compile_with("1", Options { functions: [move wrong_shape] })?; "ok" } catch { e => "${e.kind}" }) == "Kind.InvalidArgument"
+}
+
+/// Checks `source` with every library and the functions above.
+priv fn check_outcome(source: str, limits: Limits) -> str {
+    try {
+        let options = Options {
+            limits, libraries: every_library(), functions: typed_functions(), declarations: .Some(sample_declarations("")?),
+        }
+        let _ = compile_with(source, options)?
+        "ok"
+    } catch { e => "${e.kind}" }
+}
+
+test "checking hostile input ends in a typed error" {
+    // Written out, these types have two to the power of ninety parts.
+    let doubled = "cel.bind(p, x, ${repeat("cel.bind(p, ns.both(p, p), ", 90)}p == p${repeat(")", 91)}"
+    let unequal = "cel.bind(p, x, cel.bind(q, x, ${repeat("cel.bind(p, ns.both(p, p), cel.bind(q, ns.both(q, q), ", 45)}p == q${repeat(")", 92)}"
+    let result = "cel.bind(p, x, ${repeat("cel.bind(p, ns.both(p, p), ", 90)}p${repeat(")", 91)}"
+    let infinite = "cel.bind(p, [], ${repeat("cel.bind(p, p + [p], ", 80)}p${repeat(")", 81)}"
+    for source in [doubled, unequal, result] { assert check_outcome(source, DEEPEST) == "Kind.CostExceeded" }
+    assert check_outcome(infinite, DEEPEST) == "Kind.NoSuchOverload"
+    assert check_outcome("[1, 2, 3]", Limits { max_check_cost: 5 }) == "Kind.CostExceeded"
+    assert check_outcome("[1, 2, 3]", Limits { max_check_cost: 0 }) == "Kind.CostExceeded"
+    // Long and flat is fine.
+    for source in [
+        "[${repeat("[], ", 15000)}]", "[${repeat("{'a': []}, ", 5000)}]", "${repeat("x == 1 && ", 6000)}b", "[${repeat("[], [[]], ", 5000)}]",
+    ] {
+        assert check_outcome(source, DEEPEST) == "ok"
+    }
+}
+
+test "checking at the ceiling is safe" {
+    for n in [1u64, 100, 190, 199] {
+        for source in nested(n) {
+            let got = check_outcome(source, DEEPEST)
+            assert got != "Kind.Syntax" && got != "Kind.CostExceeded"
+        }
+    }
+    // The deepest walk over types at the bottom of the deepest walk over nodes.
+    let lists = "cel.bind(p, ${repeat("[", 190)}${repeat("]", 190)}, ${repeat("[", 195)}p == p${repeat("]", 195)})"
+    assert check_outcome(lists, DEEPEST) == "ok"
+}
+
+/// A value of the type `term`, with ints for its type parameters.
+priv fn value_for(term: Term) -> Value fails { Error } {
+    match term {
+        .A | .B | .Dyn | .Int => .Int(1)
+        .Bool => .Bool(true)
+        .Uint => .Uint(1)
+        .Double => .Double(1.0)
+        .String => .String("1")
+        .Bytes => eval_all("b'1'")?
+        .Timestamp => eval_all("timestamp(0)")?
+        .Duration => eval_all("duration('1s')")?
+        .Ip => eval_all("ip('10.0.0.1')")?
+        .Cidr => eval_all("cidr('10.0.0.0/8')")?
+        .ListA | .ListDyn | .ListInt => .List([.Int(1)])
+        .ListBool => .List([value_for(.Bool)?])
+        .ListUint => .List([value_for(.Uint)?])
+        .ListDouble => .List([value_for(.Double)?])
+        .ListString => .List([value_for(.String)?])
+        .ListBytes => .List([value_for(.Bytes)?])
+        .ListTimestamp => .List([value_for(.Timestamp)?])
+        .ListDuration => .List([value_for(.Duration)?])
+        .ListListA => .List([value_for(.ListA)?])
+        .ListOptionalA => .List([value_for(.OptionalA)?])
+        .MapAB => eval_all("{1: 1}")?
+        .OptionalA | .OptionalB => eval_all("optional.of(1)")?
+        .OptionalString => eval_all("optional.of('1')")?
+        .OptionalListA => eval_all("optional.of([1])")?
+        .OptionalMapAB => eval_all("optional.of({1: 1})")?
+        .TypeA => .Type("int")
+    }
+}
+
+/// Every function there is. `overloads_of` matches on them without a catch-all, so one that is added
+/// has to get a signature, and here an empty or a wrong one shows.
+priv fn every_builtin() -> Vec<Builtin> {
+    let out: Vec<Builtin> = [
+        .Add, .Subtract, .Multiply, .Divide, .Remainder, .Equal, .NotEqual, .Less, .LessEqual, .Greater, .GreaterEqual, .Size,
+        .Contains, .StartsWith, .EndsWith, .ToBool, .ToBytes, .ToDouble, .ToDuration, .ToDyn, .ToInt, .ToString, .ToTimestamp, .ToType,
+        .ToUint, .Reverse { strings: true, lists: true },
+    ]
+    for field in TimeField.values() { out.push(.Time(field)) }
+    for f in LibraryFn.values() { out.push(.Library(f)) }
+    out
+}
+
+test "every function has signatures, and takes what they say" {
+    for f in every_builtin() {
+        let overloads = overloads_of(f)
+        assert "${builtin_name(f)} has ${overloads.len() > 0}" == "${builtin_name(f)} has true"
+        // The evaluator runs these two itself, since they may skip their argument.
+        if f is .Library(g) && (g is .Or | .OrValue) { continue }
+        for o in overloads {
+            let args: Vec<Value> = []
+            for i in 0..o.count { args.push(value_for(term_at(o, i))?) }
+            let left: u64 = 100000
+            let got = try {
+                let _ = match f {
+                    .Library(g) => call_library(g, move args, mut left)?
+                    .Reverse { strings, lists } => reverse_value(strings, lists, move args, mut left)?
+                    _ => call_builtin(f, move args)?
+                }
+                "fine"
+            } catch { fault => if fault.kind is .NoSuchOverload { "refused" } else { "fine" } }
+            assert "${builtin_name(f)} $o: $got" == "${builtin_name(f)} $o: fine"
+        }
+    }
+    assert overloads_of(.Matches).len() == 1
+}
+
+/// Ways to write a value of a type. `<t>` stands for an expression of type `t`, and `<t|a>` and
+/// `<t|a|b>` for one that may use the variable `#` of type `a` and the variable `@` of type `b`. `S`,
+/// `T` and `K` stand for any types, `K` for one that can be a key.
+priv fn typing_rules() -> Vec<(str, str)> {
+    [
+        ("T", "(<bool> ? <T> : <T>)"), ("T", "<list(T)>[<int>]"), ("T", "<map(string, T)>.a"), ("T", "<map(K, T)>[<K>]"),
+        ("T", "cel.bind(#, <S>, <T|S>)"), ("T", "<optional_type(T)>.value()"), ("T", "<optional_type(T)>.orValue(<T>)"),
+        ("int", "(<int> + <int>)"), ("int", "(<int> - <int>)"), ("int", "(<int> * <int>)"), ("int", "(<int> / <int>)"), ("int", "(<int> % <int>)"),
+        ("int", "-<int>"), ("int", "size(<string>)"), ("int", "<list(T)>.size()"), ("int", "size(<map(K, T)>)"), ("int", "int(<string>)"),
+        ("int", "int(<double>)"), ("int", "int(<uint>)"), ("int", "int(<timestamp>)"), ("int", "<string>.indexOf(<string>)"),
+        ("int", "<string>.lastIndexOf(<string>, <int>)"), ("int", "<timestamp>.getHours()"), ("int", "<timestamp>.getDate('+01:00')"),
+        ("int", "<duration>.getMinutes()"), ("int", "math.bitAnd(<int>, <int>)"), ("int", "math.bitShiftLeft(<int>, <int>)"),
+        ("int", "math.least(<list(int)>)"), ("int", "math.greatest(<int>, <int>, <int>)"), ("int", "math.abs(<int>)"), ("int", "<ip>.family()"),
+        ("int", "<cidr>.prefixLength()"), ("int", "kind(<int>)"), ("int", "<int>.twice()"),
+        ("uint", "(<uint> + <uint>)"), ("uint", "uint(<int>)"), ("uint", "uint(<string>)"), ("uint", "math.bitOr(<uint>, <uint>)"), ("uint", "math.sign(<uint>)"),
+        ("double", "(<double> * <double>)"), ("double", "(<double> / <double>)"), ("double", "-<double>"), ("double", "double(<int>)"),
+        ("double", "double(<string>)"), ("double", "math.sqrt(<int>)"), ("double", "math.round(<double>)"), ("double", "math.greatest(<double>)"),
+        ("string", "(<string> + <string>)"), ("string", "string(<int>)"), ("string", "string(<bytes>)"), ("string", "string(<timestamp>)"),
+        ("string", "string(<ip>)"), ("string", "<string>.charAt(<int>)"), ("string", "<string>.substring(<int>, <int>)"), ("string", "<string>.reverse()"),
+        ("string", "<string>.replace(<string>, <string>, <int>)"), ("string", "<list(string)>.join(<string>)"), ("string", "strings.quote(<string>)"),
+        ("string", "regex.replace(<string>, 'a|b', <string>)"), ("string", "base64.encode(<bytes>)"), ("string", "<string>.trim().upperAscii()"),
+        ("string", "kind(<string>)"),
+        ("bytes", "(<bytes> + <bytes>)"), ("bytes", "bytes(<string>)"), ("bytes", "base64.decode(<string>)"),
+        ("bool", "(<T> == <T>)"), ("bool", "(<T> != <T>)"), ("bool", "(<int> < <int>)"), ("bool", "(<double> >= <double>)"), ("bool", "(<string> > <string>)"),
+        ("bool", "(<bytes> <= <bytes>)"), ("bool", "(<timestamp> < <timestamp>)"), ("bool", "(<duration> > <duration>)"), ("bool", "(<bool> < <bool>)"),
+        ("bool", "(<bool> && <bool>)"), ("bool", "(<bool> || <bool>)"), ("bool", "!<bool>"), ("bool", "(<T> in <list(T)>)"), ("bool", "(<K> in <map(K, T)>)"),
+        ("bool", "has(<map(string, T)>.b)"), ("bool", "bool(<string>)"), ("bool", "<string>.contains(<string>)"), ("bool", "<string>.matches('a+')"),
+        ("bool", "<list(S)>.all(#, <bool|S>)"), ("bool", "<list(S)>.exists(#, <bool|S>)"), ("bool", "<map(K, S)>.exists_one(#, <bool|K>)"),
+        ("bool", "<list(S)>.all(@, #, <bool|S|int>)"), ("bool", "<map(K, S)>.existsOne(@, #, <bool|S|K>)"), ("bool", "<optional_type(T)>.hasValue()"),
+        ("bool", "sets.contains(<list(T)>, <list(T)>)"), ("bool", "math.isNaN(<double>)"), ("bool", "isIP(<string>)"), ("bool", "<cidr>.containsIP(<ip>)"),
+        ("bool", "<cidr>.containsCIDR(<string>)"), ("bool", "<ip>.isLoopback()"), ("bool", "(type(<S>) == type(<T>))"),
+        ("timestamp", "(<timestamp> + <duration>)"), ("timestamp", "timestamp(<int>)"), ("timestamp", "timestamp(<string>)"),
+        ("duration", "(<timestamp> - <timestamp>)"), ("duration", "(<duration> - <duration>)"), ("duration", "duration(<string>)"),
+        ("ip", "<cidr>.ip()"), ("ip", "ip(<string>)"), ("cidr", "<cidr>.masked()"),
+        ("list(T)", "[<T>, <T>]"), ("list(T)", "[<T>, ?<optional_type(T)>]"), ("list(T)", "(<list(T)> + <list(T)>)"), ("list(T)", "<list(T)>.filter(#, <bool|T>)"),
+        ("list(T)", "<list(S)>.map(#, <T|S>)"), ("list(T)", "<map(K, S)>.map(#, <bool|K>, <T|K>)"), ("list(T)", "<map(K, S)>.transformList(@, #, <T|S|K>)"),
+        ("list(T)", "<list(T)>.sortBy(#, <int|T>)"), ("list(T)", "<list(T)>.sortBy(#, <string|T>)"), ("list(T)", "<list(T)>.slice(<int>, <int>)"),
+        ("list(T)", "<list(T)>.reverse().distinct()"), ("list(T)", "<list(list(T))>.flatten()"), ("list(T)", "optional.unwrap(<list(optional_type(T))>)"),
+        ("list(int)", "lists.range(<int>)"), ("list(int)", "<list(int)>.sort()"), ("list(string)", "<string>.split(<string>)"),
+        ("list(string)", "regex.extractAll(<string>, '[a-z]')"), ("list(K)", "<map(K, T)>.map(#, #)"),
+        ("map(K, T)", "{<K>: <T>, <K>: <T>}"), ("map(K, T)", "{?<K>: <optional_type(T)>}"), ("map(K, T)", "<map(K, S)>.transformMap(@, #, <T|S|K>)"),
+        ("map(K, T)", "<list(S)>.transformMapEntry(@, #, {<K|S|int>: <T|S|int>})"),
+        ("optional_type(T)", "optional.of(<T>)"), ("optional_type(T)", "optional.ofNonZeroValue(<T>)"), ("optional_type(T)", "<list(T)>[?<int>]"),
+        ("optional_type(T)", "<map(string, T)>.?a"), ("optional_type(T)", "<optional_type(map(K, T))>[<K>]"), ("optional_type(T)", "<list(T)>.first()"),
+        ("optional_type(T)", "<optional_type(T)>.or(<optional_type(T)>)"), ("optional_type(T)", "<optional_type(S)>.optMap(#, <T|S>)"),
+        ("optional_type(T)", "<optional_type(S)>.optFlatMap(#, <optional_type(T)|S>)"), ("optional_type(string)", "regex.extract(<string>, 'a.')"),
+    ]
+}
+
+priv const SIMPLE_TYPES: [str; 10] = ["int", "string", "bool", "uint", "double", "bytes", "timestamp", "duration", "ip", "cidr"]
+
+priv fn random_type(mut t: std.Tape, room: u64) -> str {
+    match t.pick(if room == 0 { 5 } else { 9 }) {
+        0 | 1 | 2 | 3 | 4 => SIMPLE_TYPES[t.pick(SIMPLE_TYPES.len())].clone()
+        5 | 6 => "list(${random_type(mut t, room - 1)})"
+        7 => "map(${SIMPLE_TYPES[t.pick(4)]}, ${random_type(mut t, room - 1)})"
+        _ => "optional_type(${random_type(mut t, room - 1)})"
+    }
+}
+
+/// What is inside the brackets when `wanted` is `name(...)`.
+priv fn inside(wanted: str, name: str) -> Option<str> {
+    if !wanted.starts_with("$name(") { return .None }
+    .Some(wanted[name.len() + 1..wanted.len() - 1].clone())
+}
+
+/// The type parameters `S`, `T` and `K` of a rule, by position.
+priv struct Chosen { s: str, t: str, k: str }
+
+/// Whether a rule for `pattern` gives a `wanted`, and with what type parameters.
+priv fn choose(pattern: str, wanted: str, mut chosen: Chosen) -> bool {
+    if pattern == wanted { return true }
+    match pattern {
+        "T" => { chosen.t = wanted.clone(); true }
+        "list(T)" => match inside(wanted, "list") { .Some(x) => { chosen.t = move x; true }, .None => false }
+        "optional_type(T)" => match inside(wanted, "optional_type") { .Some(x) => { chosen.t = move x; true }, .None => false }
+        "list(K)" => match inside(wanted, "list") {
+            .Some(x) => { let ok = x == "int" || x == "string" || x == "bool" || x == "uint"; chosen.k = move x; ok }
+            .None => false
+        }
+        "map(K, T)" => match inside(wanted, "map") {
+            .Some(x) => {
+                let comma = x.find(", ") ?? 0
+                chosen.k = x[0..comma].clone()
+                chosen.t = x[comma + 2..x.len()].clone()
+                true
+            }
+            .None => false
+        }
+        _ => false
+    }
+}
+
+priv struct Local { name: str, kind: str }
+
+/// The shortest expressions of a type: a literal, a variable or a macro variable.
+priv fn leaf(mut t: std.Tape, wanted: str, scope: [Local]) -> str {
+    let names = [l.name.clone() for l in scope if l.kind == wanted]
+    if names.len() > 0 && t.pick(3) > 0 { return names[t.pick(names.len())].clone() }
+    match wanted {
+        "int" => ["x", "0", "-1", "2", "l[1]", "a.b"][t.pick(6)].clone()
+        "uint" => ["u", "0u", "3u"][t.pick(3)].clone()
+        "double" => ["d", "-0.5", "1e300"][t.pick(3)].clone()
+        "string" => ["s", "'a'", "''", "'12'", "a.b.c"][t.pick(5)].clone()
+        "bool" => ["b", "true", "false"][t.pick(3)].clone()
+        "bytes" => ["y", "b'a'"][t.pick(2)].clone()
+        "timestamp" => "t"
+        "duration" => "r"
+        "ip" => "address"
+        "cidr" => "range"
+        _ => {
+            if inside(wanted, "list") is .Some(x) { return if t.pick(3) == 0 { "[]" } else { "[${leaf(mut t, x, scope)}]" } }
+            if inside(wanted, "optional_type") is .Some(x) { return if t.pick(3) == 0 { "optional.none()" } else { "optional.of(${leaf(mut t, x, scope)})" } }
+            let x = inside(wanted, "map") ?? ""
+            let comma = x.find(", ") ?? 0
+            if t.pick(4) == 0 { "{}" } else { "{${leaf(mut t, x[0..comma], scope)}: ${leaf(mut t, x[comma + 2..x.len()], scope)}}" }
+        }
+    }
+}
+
+/// A random expression that ought to have the type `wanted`. Now and then a part of it has another.
+priv fn typed_expr(mut t: std.Tape, rules: [(str, str)], wanted: str, scope: [Local], room: u64) -> str {
+    if t.pick(40) == 0 { return typed_expr(mut t, rules, random_type(mut t, 1), scope, room) }
+    if room == 0 || t.pick(5) == 0 { return leaf(mut t, wanted, scope) }
+    let chosen = Chosen { s: random_type(mut t, 1), t: random_type(mut t, 1), k: SIMPLE_TYPES[t.pick(4)].clone() }
+    // The first seven fit every type, and shouldn't crowd out the rest.
+    let from: u64 = if t.pick(4) == 0 { 0 } else { 7 }
+    let fitting: Vec<u64> = []
+    for i in from..rules.len() {
+        let unused = Chosen { s: "", t: "", k: "" }
+        if choose(rules[i].0, wanted, mut unused) { fitting.push(i) }
+    }
+    if fitting.len() == 0 { return leaf(mut t, wanted, scope) }
+    let picked = fitting[t.pick(fitting.len())]
+    let _ = choose(rules[picked].0, wanted, mut chosen)
+    let text = rules[picked].1.clone()
+    let out = ""
+    let i: u64 = 0
+    while i < text.len() {
+        let c = text[i..i + 1]
+        // A hole starts with a letter; the operators `<` and `<=` are followed by something else.
+        let end = i + run_end(text[i..text.len()], 0) { b => b != '>' }
+        if c == "<" && i + 1 < text.len() && text.byte(i + 1) != ' ' && text.byte(i + 1) != '=' {
+            let kinds: Vec<str> = []
+            let hole = text[i + 1..end].clone()
+            for kind in hole.split("|") { kinds.push(fill(kind, chosen)) }
+            let inner: Vec<Local> = [Local { name: l.name.clone(), kind: l.kind.clone() } for l in scope]
+            if kinds.len() > 1 { inner.push(Local { name: "v$room", kind: kinds[1].clone() }) }
+            if kinds.len() > 2 { inner.push(Local { name: "k$room", kind: kinds[2].clone() }) }
+            out.push(typed_expr(mut t, rules, kinds[0], inner, room - 1))
+            i = end + 1
+            continue
+        }
+        out.push(if c == "#" { "v$room" } else if c == "@" { "k$room" } else { c.clone() })
+        i += 1
+    }
+    out
+}
+
+/// `kind` with the type parameters of a rule filled in.
+priv fn fill(kind: str, chosen: Chosen) -> str {
+    let out = ""
+    for i in 0..kind.len() {
+        match kind.byte(i) {
+            'S' => out.push(chosen.s)
+            'T' => out.push(chosen.t)
+            'K' => out.push(chosen.k)
+            _ => out.push(kind[i..i + 1])
+        }
+    }
+    out
+}
+
+/// Whether the checker met dyn or null anywhere in `source`: a mixed list, for one. Those are the
+/// two ways in which a value may have another type than the one deduced.
+priv fn meets_dyn(source: str) -> bool fails { Error } {
+    let options = Options { libraries: every_library(), functions: typed_functions() }
+    let p = compile_with(source, options)?
+    let c = Checker { types: new_types(1000000), scopes: [], settled: [] }
+    let _ = check_node(p, sample_declarations("")?, mut c, p.root)?
+    let vague = [DYN, NULL]
+    for shape in c.types.nodes {
+        let found = match shape {
+            .List(a) | .Optional(a) | .TypeOf(a) => holds_id(vague, a)
+            .Map(a, b) => holds_id(vague, a) || holds_id(vague, b)
+            _ => false
+        }
+        if found { return true }
+    }
+    for b in c.types.bindings { if holds_id(vague, b) { return true } }
+    false
+}
+
+priv fn holds_id(ids: [u64], id: u64) -> bool {
+    for i in ids { if i == id { return true } }
+    false
+}
+
+/// Whether `v` is a value of type `t`.
+priv fn has_static_type(v: Value, t: Type) -> bool {
+    match (v, t) {
+        (_, .Dyn) => true
+        (.List(items), .List(element)) => for i in items { if !has_static_type(i, element.view()) { break false } } else { true }
+        (.Map(m), .Map(key, value)) => for e in m.entries_view() {
+            if !has_static_type(e.key, key.view()) || !has_static_type(e.value, value.view()) { break false }
+        } else { true }
+        (.Optional(o), .Optional(held)) => match o.get_view() { .Some(x) => has_static_type(x, held.view()), .None => true }
+        (.List(_), _) | (.Map(_), _) | (.Optional(_), _) => false
+        _ => has_type(v, t.value_type())
+    }
+}
+
+test "what checks never fails for its types, and gives a value of the deduced type" (seed: u64, mut tape: std.Tape) {
+    let source = typed_expr(mut tape, typing_rules(), random_type(mut tape, 2), [], 3)
+    match try compile_with(source, Options {
+        libraries: every_library(), functions: typed_functions(), declarations: .Some(sample_declarations("")?),
+    }) {
+        .Err(e) => assert !(e.kind is .Syntax | .Unsupported | .UnknownFunction)
+        .Ok(p) => {
+            let env = sample_bindings()?
+            let plain = compile_with(source, Options { libraries: every_library(), functions: typed_functions() })?
+            let (got, unchecked) = (try p.eval(env), try plain.eval(env))
+            // Checking changes nothing about the result.
+            let same = match (got, unchecked) {
+                (.Ok(a), .Ok(b)) => show(a) == show(b)
+                (.Err(a), .Err(b)) => a.kind == b.kind
+                _ => false
+            }
+            assert "$source: $same" == "$source: true"
+            if meets_dyn(source)? { return }
+            let verdict = match got {
+                .Ok(v) => if p.result_type() is .Some(t) && has_static_type(v, t) { "fine" } else { "${show(v)} isn't a ${type_text(p)}" }
+                .Err(e) => if e.kind is .NoSuchOverload | .UndeclaredReference | .UnknownFunction | .InvalidKey { e.message() } else { "fine" }
+            }
+            assert "$source: $verdict" == "$source: fine"
+        }
+    }
+}
+
+test "checking any text gives a type or a typed error, and a smaller budget changes nothing else" (seed: u64, mut tape: std.Tape) {
+    let source = match tape.pick(3) {
+        0 => random_source(mut tape)
+        1 => random_expr(mut tape, 4)
+        _ => random_call(mut tape)
+    }
+    let budget = tape.pick(300)
+    let options = Options { libraries: every_library(), functions: typed_functions(), declarations: .Some(sample_declarations("")?) }
+    let small = Options {
+        libraries: every_library(), functions: typed_functions(), declarations: .Some(sample_declarations("")?),
+        limits: Limits { max_check_cost: budget },
+    }
+    let whole = try { type_text(compile_with(source, options)?) } catch { e => {
+        let at = e.at ?? Position { offset: std.u64.MAX, line: 0, column: 0 }
+        assert at.offset <= source.len() && at.line >= 1 && at.column >= 1
+        e.message()
+    } }
+    let (part, limited) = try { (type_text(compile_with(source, small)?), false) } catch { e => (e.message(), e.is_limit()) }
+    assert limited || part == whole
+}

@@ -1,0 +1,370 @@
+/// Tests that hostile input ends in a typed error, never in a crash or a long wait.
+namespace cel
+
+/// Work as deep as the library ever allows.
+priv const DEEPEST: Limits = Limits { max_source_bytes: 10000000, max_depth: DEPTH_CEILING, max_cost: 1000000 }
+
+priv fn repeat(s: str, n: u64) -> str {
+    let out = ""
+    for _i in 0..n { out.push(s) }
+    out
+}
+
+priv fn outcome(source: str, env: Env, limits: Limits) -> str {
+    try {
+        let options = Options { limits, libraries: every_library() }
+        let _ = compile_with(source, options)?.eval_with(env, limits)?
+        "ok"
+    } catch { e => "${e.kind}" }
+}
+
+/// Expressions that nest `n` levels, each in another way.
+priv fn nested(n: u64) -> Vec<str> {
+    [
+        "${repeat("(", n)}1${repeat(")", n)}",
+        "${repeat("[", n)}${repeat("]", n)}",
+        "${repeat("{1:", n)}1${repeat("}", n)}",
+        "${repeat("[0][", n)}0${repeat("]", n)}",
+        "${repeat("size([", n)}0${repeat("])", n)}",
+        "${repeat("1<1+1*(", n)}1${repeat(")", n)}",
+        "${repeat("[1].all(x,", n)}true${repeat(")", n)}",
+        "${repeat("[1].map(x,true,", n)}1${repeat(")", n)}",
+        "${repeat("[1].all(i,v,", n)}true${repeat(")", n)}",
+        "${repeat("[1].transformMap(i,v,true,", n)}1${repeat(")", n)}",
+        "${repeat("cel.bind(x,1,", n)}x${repeat(")", n)}",
+        "${repeat("cel.bind(x,", n)}1${repeat(",x)", n)}",
+        "${repeat("[1].sortBy(x,", n)}1${repeat(")", n)}",
+        "${repeat("[", n)}1${repeat("].flatten(300)", n)}",
+        "'%s'.format([${repeat("[", n)}${repeat("]", n)}])",
+        "${repeat("optional.of(", n)}1${repeat(")", n)}",
+        "${repeat("optional.none().or(", n)}optional.none()${repeat(")", n)}",
+        "${repeat("optional.of(1).optMap(x,", n)}x${repeat(")", n)}",
+        "${repeat("{?1:optional.of(", n)}1${repeat(")}", n)}",
+        "{}${repeat(".?a", n)}",
+        "[[1]]${repeat(".map(x,optional.of(x))", n)}",
+        "${repeat("false?1:", n)}1",
+        "${repeat("true?(", n)}1${repeat("):1", n)}",
+        "${repeat("!(", n)}true${repeat(")", n)}",
+        "${repeat("-(", n)}1${repeat(")", n)}",
+        "${repeat("1+", n)}1",
+        "x${repeat(".a", n)}",
+        "x${repeat("[0]", n)}",
+        "x${repeat(".f()", n)}",
+        "[[1]]${repeat(".map(x,[x])", n)}",
+        "x${repeat(".a", n)}{}",
+    ]
+}
+
+test "nesting up to the ceiling is safe and past it is refused" {
+    for n in [1u64, 50, 90, 150, 190, 199] {
+        for source in nested(n) {
+            let got = outcome(source, Env.new(), DEEPEST)
+            // Not running out of stack is the point. Some of these fail to evaluate, as they should.
+            assert got != "Kind.Syntax" && got != "Kind.CostExceeded"
+        }
+    }
+    for n in [201u64, 5000, 100000] {
+        for source in nested(n) {
+            assert outcome(source, Env.new(), DEEPEST) == "Kind.NestingTooDeep"
+        }
+    }
+}
+
+test "a larger max_depth than the ceiling changes nothing" {
+    let limits = Limits { max_depth: std.u64.MAX, max_source_bytes: std.u64.MAX }
+    assert outcome("${repeat("(", 100000)}1", Env.new(), limits) == "Kind.NestingTooDeep"
+    assert outcome("(1)", Env.new(), Limits { max_depth: 0 }) == "Kind.NestingTooDeep"
+    assert outcome("1", Env.new(), Limits { max_depth: 1 }) == "ok"
+}
+
+test "long but flat expressions don't nest" {
+    for source in [
+        "${repeat("true && ", 5000)}true",
+        "${repeat("false || ", 5000)}true",
+        "${repeat("!", 50000)}true",
+        "${repeat("-", 50000)}(1)",
+        "[${repeat("1,", 20000)}]",
+        "'${repeat("a", 60000)}'",
+        "1${repeat(" ", 60000)}",
+    ] {
+        assert outcome(source, Env.new(), Limits {}) == "ok"
+    }
+}
+
+test "source size" {
+    assert outcome("12345", Env.new(), Limits { max_source_bytes: 5 }) == "ok"
+    assert outcome("123456", Env.new(), Limits { max_source_bytes: 5 }) == "Kind.SourceTooLong"
+}
+
+test "bound values may nest only so deep" {
+    let v: Value = .Int(1)
+    for _i in 0..MAX_VALUE_DEPTH { v = .List([move v]) }
+    let env = Env.new()
+    env.bind("v", v.clone())?
+    // The deepest walks there are: a deep value compared at the bottom of a deep expression, and
+    // a value that nested macros keep wrapping.
+    for source in [
+        "${repeat("[1].all(x,", 190)}v == v${repeat(")", 190)}",
+        "${repeat("[v].map(x,", 90)}[x] == [v] || v in [v]${repeat(")", 90)}",
+        "[v]${repeat(".map(x, [x])", 150)} == [v]${repeat(".map(x, [x])", 150)}",
+        "[v].map(x, ${repeat("[", 150)}x${repeat("]", 150)}).map(x, x)",
+    ] {
+        let got = outcome(source, env, DEEPEST)
+        assert got == "ok" || got == "Kind.ValueTooDeep"
+    }
+    let deeper: Value = .List([move v])
+    assert (try { env.bind("w", move deeper)?; "bound" } catch { e => "${e.kind}" }) == "Kind.ValueTooDeep"
+}
+
+test "cost stops expressions that multiply their work" {
+    let ten = "[0,1,2,3,4,5,6,7,8,9]"
+    for source in [
+        "${repeat("$ten.all(x,", 9)}true${repeat(")", 9)}",
+        "${repeat("$ten.map(x,", 9)}x${repeat(")", 9)}",
+        "${repeat("$ten.transformMapEntry(i, v, {i: ", 9)}v${repeat("})", 9)}",
+        "[[1,1]]${repeat(".map(x, x + x)", 60)}",
+        "['0123456789abcdef']${repeat(".map(x, x + x)", 60)}",
+        "[[1]]${repeat(".map(x, [x, x])", 60)}",
+        "['0123456789abcdef']${repeat(".map(x, x.replace('', x))", 60)}",
+        "['0123456789abcdef']${repeat(".map(x, [x, x].join(x))", 60)}",
+        "[[1]]${repeat(".map(x, '%s%s'.format([x, x]))", 60)}",
+        "[[1]]${repeat(".map(x, [x, x].flatten())", 60)}",
+        "${repeat("cel.bind(x, [1, 1], ", 1)}${repeat("cel.bind(x, x + x, ", 60)}x${repeat(")", 61)}",
+        "$ten.map(x, lists.range(200000))",
+        "[lists.range(100000)].map(x, x.reverse().sort())",
+        "[lists.range(3000)].map(x, sets.equivalent(x, x))",
+        "[lists.range(3000)].map(x, x.distinct())",
+        "$ten.map(w, $ten.map(x, $ten.map(y, $ten.map(z, '%.100f %.100e'.format([1e308, 5e-324])))))",
+        "[lists.range(100).map(x, 'a').join()].map(x, lists.range(9000).map(y, x.split('')))",
+        "$ten.all(x, $ten.all(y, $ten.all(z, 'a'.matches('b') || true)))",
+        "$ten.map(x, regex.extractAll('${repeat("a", 30000)}', 'a*b|a'))",
+        "$ten.map(x, regex.replace('${repeat("a", 5000)}', '', '${repeat("b", 5000)}'))",
+        "$ten.all(x, $ten.all(y, 'a'.matches('(?i)${repeat("\\\\pL", 1000)}') || true))",
+        "$ten.all(x, '${repeat("a", 30000)}'.contains('${repeat("a", 15000)}b') || true)",
+    ] {
+        // The start of the source says which one failed.
+        let head = source[0..std.num.min(source.len(), 60)]
+        assert "$head: ${outcome(source, Env.new(), Limits {})}" == "$head: Kind.CostExceeded"
+    }
+}
+
+test "logic never absorbs a limit" {
+    let limits = Limits { max_cost: 60 }
+    let costly = "[1,2,3,4,5,6,7,8,9].all(x, [1,2,3,4,5,6,7,8,9].all(y, x * y > 0))"
+    for source in ["$costly || true", "!$costly && false", "[1].exists(z, $costly || true)", "true ? $costly || true : 1"] {
+        assert outcome(source, Env.new(), limits) == "Kind.CostExceeded"
+    }
+}
+
+test "a program keeps the limits it was compiled with" {
+    let p = compile_with("[1,2,3,4].all(x, x > 0)", Options { limits: Limits { max_cost: 10 } })?
+    let env = Env.new()
+    assert (try { p.eval(env)?; "ok" } catch { e => "${e.kind}" }) == "Kind.CostExceeded"
+    assert (try { p.eval_bool(env)?; "ok" } catch { e => "${e.kind}" }) == "Kind.CostExceeded"
+    assert p.eval_with(env, Limits {})? == .Bool(true)
+    assert p.eval_bool_with(env, Limits {})?
+}
+
+test "reading a failed variable costs as much as its error is long" {
+    let reads = "${repeat("x || ", 200)}true"
+    let short = "cel.bind(x, {}.a, [1,2,3,4,5,6,7,8,9].all(i, $reads))"
+    let long = "cel.bind(x, {}.${repeat("a", 30000)}, [1,2,3,4,5,6,7,8,9].all(i, $reads))"
+    assert outcome(short, Env.new(), Limits { max_cost: 20000 }) == "ok"
+    assert outcome(long, Env.new(), Limits { max_cost: 1000000 }) == "Kind.CostExceeded"
+}
+
+test "looking a name up in a container costs as much as the names tried" {
+    let part = repeat("a", 60)
+    let path = "$part${repeat(".$part", 40)}"
+    let env = Env.new()
+    env.bind("$path.z", .Int(1))?
+    let source = "${repeat("true || $path == 1 || ", 1)}true"
+    assert outcome("$path == 1 || true", env, Limits { max_cost: 7000 }) == "ok"
+    env.set_container("$part${repeat(".$part", 19)}")?
+    // 41 names in 20 scopes, each up to 230 units long.
+    assert outcome("$path == 1 || true", env, Limits { max_cost: 50000 }) == "Kind.CostExceeded"
+    assert outcome(source, env, Limits { max_cost: 50000 }) == "ok"
+}
+
+test "asking about a large value is cheap" {
+    let items: Vec<Value> = []
+    for i in 0..100000 { items.push(.Int(i.to_i64())) }
+    let env = Env.new()
+    env.bind("big", Value.object([("items", .List(move items))])?)?
+    let limits = Limits { max_cost: 100 }
+    assert outcome("size(big.items) == 100000 && big.items[99999] == 99999 && has(big.items)", env, limits) == "ok"
+    assert outcome("big.items == []", env, limits) == "Kind.CostExceeded"
+    assert outcome("5 in big.items", env, limits) == "Kind.CostExceeded"
+}
+
+/// Tokens that make most parser states reachable from a random sequence.
+priv fn random_source(mut t: std.Tape) -> str {
+    let words = [
+        "1", "2u", "0.5", "-", "'a'", "b'b'", "true", "null", "x", "m", ".a", ".", "[", "]", "(", ")", "{", "}", ",", ":", "?", "+", "*",
+        "/", "%", "!", "&&", "||", "==", "<", " in ", "size(", "[1,2].map(x,", "m.all(x,", "has(m.a)", "matches('a','", "'", "\\", "\n", "//",
+        "é", "`", "9223372036854775807", "timestamp(", "duration('1h')", "e5", "0x",
+    ]
+    let out = ""
+    let n = t.pick(16)
+    for _i in 0..n { out.push(words[t.pick(words.len())]) }
+    out
+}
+
+test "any text gives a program or a typed error with a place inside it" (seed: u64, mut tape: std.Tape) {
+    let source = random_source(mut tape)
+    match try compile(source) {
+        .Ok(p) => assert p.nodes.len() > 0
+        .Err(e) => {
+            let at = e.at ?? Position { offset: std.u64.MAX, line: 0, column: 0 }
+            assert at.offset <= source.len() && at.line >= 1 && at.column >= 1
+        }
+    }
+}
+
+/// A well-formed expression, mostly of ints and bools, that nests at most `room` levels.
+priv fn random_expr(mut t: std.Tape, room: u64) -> str {
+    if room == 0 {
+        return match t.pick(8) {
+            0 => "1", 1 => "-3", 2 => "true", 3 => "false", 4 => "x", 5 => "m.a", 6 => "'s'", _ => "2.5"
+        }
+    }
+    let a = random_expr(mut t, t.pick(room))
+    let b = random_expr(mut t, t.pick(room))
+    match t.pick(18) {
+        0 => "($a + $b)"
+        1 => "($a * $b)"
+        2 => "($a / $b)"
+        3 => "($a == $b)"
+        4 => "($a < $b)"
+        5 => "($a && $b)"
+        6 => "($a || $b)"
+        7 => "($a ? $b : $a)"
+        8 => "[$a, $b]"
+        9 => "[$a].map(x, $b)"
+        10 => "[$a, $b].exists(x, $b)"
+        11 => "{'k': $a}.k"
+        12 => "optional.of($a).orValue($b)"
+        13 => "($a).?a.optMap(x, $b).hasValue()"
+        14 => "[$a, ?m.?a, ?optional.none(), $b][?2]"
+        15 => "cel.bind(x, $a, $b)"
+        16 => "[$a, $b].sortBy(x, $b)"
+        _ => "size([$a, $b])"
+    }
+}
+
+priv fn random_env() -> Env fails { Error } {
+    let env = sample_env()?
+    env.bind("x", .Int(7))?
+    env
+}
+
+priv fn random_text(mut t: std.Tape) -> str {
+    let out = "'"
+    let n = t.pick(6)
+    for _i in 0..n { out.push(["a", "b", "é", "😀", " ", "%", "%s", "%d", "%.2f", "%x", ",", "=", "YQ", "1"][t.pick(14)]) }
+    out.push("'")
+    out
+}
+
+priv fn random_argument(mut t: std.Tape, room: u64) -> str {
+    match t.pick(if room == 0 { 8 } else { 11 }) {
+        0 => "${t.pick(5)}"
+        1 => ["-1", "-9223372036854775808", "9223372036854775807", "64"][t.pick(4)].clone()
+        2 => ["1.5", "-2.5", "5e-324", "1.7976931348623157e308", "(0.0/0.0)", "(1.0/0.0)"][t.pick(6)].clone()
+        3 => ["0u", "3u", "18446744073709551615u"][t.pick(3)].clone()
+        4 | 5 => random_text(mut t)
+        6 => ["b''", "b'\\xff'", "null", "true", "int", "duration('1s')"][t.pick(6)].clone()
+        7 => ["'(a*)b?'", "'[^a]|(b)'", "'^'", "r'\\1'", "ip('10.0.0.1')", "ip('fe80::1')", "cidr('10.0.0.0/7')", "'fe80::/10'"][t.pick(8)].clone()
+        8 => "[${random_argument(mut t, room - 1)}, ${random_argument(mut t, room - 1)}]"
+        9 => "optional.of(${random_argument(mut t, room - 1)})"
+        _ => "{'k': ${random_argument(mut t, room - 1)}}"
+    }
+}
+
+/// A call of a library function on arguments of any type.
+priv fn random_call(mut t: std.Tape) -> str {
+    let names = [
+        "charAt", "indexOf", "lastIndexOf", "join", "lowerAscii", "upperAscii", "replace", "split", "substring", "trim", "format",
+        "reverse", "slice", "flatten", "sort", "distinct", "hasValue", "value", "or", "orValue", "unwrapOpt", "first", "last",
+        "containsIP", "containsCIDR", "family", "isUnspecified", "isLoopback", "isGlobalUnicast", "isLinkLocalMulticast",
+        "isLinkLocalUnicast", "ip", "masked", "prefixLength", "isMask",
+    ]
+    let globals = [
+        "strings.quote", "math.least", "math.greatest", "math.ceil", "math.floor", "math.round", "math.trunc", "math.abs", "math.sign",
+        "math.sqrt", "math.isNaN", "math.isInf", "math.isFinite", "math.bitAnd", "math.bitOr", "math.bitXor", "math.bitNot",
+        "math.bitShiftLeft", "math.bitShiftRight", "sets.contains", "sets.equivalent", "sets.intersects", "lists.range",
+        "base64.encode", "base64.decode", "optional.of", "optional.none", "optional.ofNonZeroValue", "optional.unwrap",
+        "regex.extract", "regex.extractAll", "regex.replace", "ip", "cidr", "isIP", "isCIDR", "ip.isCanonical",
+    ]
+    let args: Vec<str> = []
+    let n = t.pick(4)
+    for _i in 0..n { args.push(random_argument(mut t, 2)) }
+    let list = std.text.join(args, ", ")
+    if t.pick(2) == 0 { return "${globals[t.pick(globals.len())]}($list)" }
+    "${random_argument(mut t, 2)}.${names[t.pick(names.len())]}($list)"
+}
+
+priv fn compile_all(source: str) -> Program fails { Error } { compile_with(source, Options { libraries: every_library() })? }
+
+test "library functions take any arguments, and a smaller budget changes nothing else" (seed: u64, mut tape: std.Tape) {
+    let p = compile_all(random_call(mut tape))?
+    let env = Env.new()
+    let full = try p.eval_with(env, Limits { max_cost: 100000 })
+    let small = try p.eval_with(env, Limits { max_cost: tape.pick(300) })
+    // Compared as text, because NaN isn't equal to itself.
+    assert (small is .Err(e) && e.kind is .CostExceeded) || "$small" == "$full"
+}
+
+test "well-formed expressions parse, and evaluation is repeatable" (seed: u64, mut tape: std.Tape) {
+    let p = compile_all(random_expr(mut tape, 6))?
+    let env = random_env()?
+    assert (try p.eval(env)) == (try p.eval(env))
+}
+
+test "&& and || don't depend on the order of their terms" (seed: u64, mut tape: std.Tape) {
+    let env = random_env()?
+    let a = random_expr(mut tape, 4)
+    let b = random_expr(mut tape, 4)
+    for op in ["&&", "||"] {
+        let one = try compile_all("($a) $op ($b)")?.eval(env)
+        let two = try compile_all("($b) $op ($a)")?.eval(env)
+        // Which error is reported may differ, but not whether there is one.
+        assert (one is .Err(_) && two is .Err(_)) || one == two
+    }
+}
+
+test "a smaller budget gives the same answer or none" (seed: u64, mut tape: std.Tape) {
+    let env = random_env()?
+    let p = compile_all(random_expr(mut tape, 5))?
+    let small = try p.eval_with(env, Limits { max_cost: tape.pick(200) })
+    assert (small is .Err(e) && e.kind is .CostExceeded) || small == (try p.eval(env))
+}
+
+test "a measured evaluation tells the least budget that is enough" {
+    let program = compile("[1, 2, 3].all(x, x < 10) && 'abc'.contains('b')")?
+    let (value, cost) = program.eval_measured(Env.new(), Limits {})?
+    assert value.equals(.Bool(true)) && cost > 0
+    assert program.eval_bool_with(Env.new(), Limits { max_cost: cost })?
+    assert (try program.eval_bool_with(Env.new(), Limits { max_cost: cost - 1 })).err() is .Some(e) && e.is_limit()
+}
+
+/// Any pattern gives an answer or a typed error, whole or cut off anywhere.
+test "any pattern gives an answer or a typed error" (seed: u64, mut tape: std.Tape) {
+    let parts = [
+        "a", "k", "0", "1", "{", "}", ",", "{2}", "{0,}", "{01}", "{1,02}", "(", ")", "|", "*", "+", "?", "^", "$", ".", "-",
+        "(?i)", "(?-i:", "(?P<n>", "(?<n>", "(?", "[", "]", "[^", "[:alpha:]", "[[:^lower:]]", ":]", "&&", "\\", "\\0", "\\07", "\\12", "\\1",
+        "\\w", "\\W", "\\b", "\\B", "\\p", "\\pL", "\\p{", "\\p{Greek}", "\\x", "\\x{61}", "\\x{", "\\Q", "é", "ſ", "\n", " ",
+    ]
+    let pattern = ""
+    for _i in 0..tape.pick(12) { pattern.push(parts[tape.pick(parts.len())]) }
+    let env = Env.new()
+    env.bind("p", .String(pattern.clone()))?
+    env.bind("t", .String(["", "a", "ka\n", "éſ"][tape.pick(4)].clone()))?
+    for source in ["t.matches(p)", "regex.replace(t, p, 'x').size() >= 0", "regex.extractAll(t, p).size() >= 0", "regex.extract(t, p).hasValue() || true"] {
+        let program = compile_with(source, Options { libraries: [.Regex] })?
+        match try program.eval(env) {
+            .Ok(_) => ()
+            .Err(e) => assert e.kind == .InvalidArgument || e.is_limit()
+        }
+    }
+}

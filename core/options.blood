@@ -1,0 +1,49 @@
+/// What an expression may use beyond the standard language.
+namespace cel
+
+/// Macros and functions that aren't part of standard CEL. None is on by default. Each behaves as
+/// the extension of the same name in cel-go.
+@derive(Copy, Eq, Show)
+pub enum Library {
+    /// `all`, `exists` and `existsOne` with an index or key and a value, and `transformList`,
+    /// `transformMap` and `transformMapEntry`.
+    TwoVariableMacros
+    /// `charAt`, `indexOf`, `lastIndexOf`, `substring`, `split`, `join`, `replace`, `trim`,
+    /// `reverse`, `lowerAscii`, `upperAscii`, `format` and `strings.quote`.
+    Strings
+    /// `math.least`, `math.greatest`, rounding, `abs`, `sign`, `sqrt`, tests for `NaN` and
+    /// infinity, and bit operations.
+    Math
+    /// `sets.contains`, `sets.equivalent` and `sets.intersects`.
+    Sets
+    /// `slice`, `flatten`, `sort`, `sortBy`, `distinct`, `reverse` and `lists.range`.
+    Lists
+    /// `base64.encode` and `base64.decode`.
+    Encoders
+    /// `cel.bind(name, value, expression)`.
+    Bindings
+    /// `a.?b`, `a[?i]`, `[?x]`, `{?k: x}`, `optional.of` and the functions on optional values.
+    Optionals
+    /// `regex.extract`, `regex.extractAll` and `regex.replace`. Turns on `Optionals` too, because
+    /// `regex.extract` returns one.
+    Regex
+    /// `ip`, `cidr`, `isIP`, `isCIDR`, `ip.isCanonical` and the methods on addresses and ranges.
+    Network
+}
+
+/// How to compile an expression: `Options { libraries: [.TwoVariableMacros] }`.
+pub struct Options {
+    pub limits: Limits = Limits {}
+    pub libraries: Vec<Library> = []
+    /// Functions of your own. When several with one name take the same arguments, the first is
+    /// called.
+    pub functions: Vec<Function> = []
+    /// Turns on the static type checker: `compile_with` then refuses unknown names and functions and
+    /// arguments of the wrong type, and `Program.result_type` tells the type of the result.
+    pub declarations: Option<Declarations> = .None
+}
+
+priv fn is_on(libraries: [Library], wanted: Library) -> bool {
+    for l in libraries { if l == wanted { return true } }
+    false
+}

@@ -1,0 +1,14 @@
+/// `cel`: a Common Expression Language (CEL) parser and evaluator with bounded cost.
+///
+/// No capabilities, no FFI, no `unsafe`. See the README for what is not implemented.
+Package {
+    name: "cel"
+    version: "0.0.1"
+    src: "."
+    caps: []
+    test_caps: []
+    deps: [
+        // For matches(): linear time, no capabilities, no dependencies of its own.
+        Dep { name: "regex", source: .Blood }
+    ]
+}

@@ -1,0 +1,330 @@
+/// The standard operators, functions and conversions over values that are already evaluated.
+namespace cel
+
+priv fn no_overload(what: str, args: [Value]) -> Fault {
+    let types: Vec<str> = [type_name(a) for a in args]
+    Fault { kind: .NoSuchOverload, detail: "no such overload: $what(${std.text.join(types, ", ")})" }
+}
+
+priv fn cannot_convert(from: str, to: str) -> Fault {
+    Fault { kind: .InvalidArgument, detail: "cannot convert this $from to $to" }
+}
+
+priv fn out_of_range(to: str) -> Fault { Fault { kind: .Overflow, detail: "value is out of range for $to" } }
+
+priv fn builtin_name(f: Builtin) -> str {
+    match f {
+        .Add => "+"
+        .Subtract => "-"
+        .Multiply => "*"
+        .Divide => "/"
+        .Remainder => "%"
+        .Equal => "=="
+        .NotEqual => "!="
+        .Less => "<"
+        .LessEqual => "<="
+        .Greater => ">"
+        .GreaterEqual => ">="
+        .Size => "size"
+        .Contains => "contains"
+        .StartsWith => "startsWith"
+        .EndsWith => "endsWith"
+        .Matches => "matches"
+        .ToBool => "bool"
+        .ToBytes => "bytes"
+        .ToDouble => "double"
+        .ToDuration => "duration"
+        .ToDyn => "dyn"
+        .ToInt => "int"
+        .ToString => "string"
+        .ToTimestamp => "timestamp"
+        .ToType => "type"
+        .ToUint => "uint"
+        .Time(field) => match field {
+            .FullYear => "getFullYear"
+            .Month => "getMonth"
+            .DayOfYear => "getDayOfYear"
+            .DayOfMonth => "getDayOfMonth"
+            .Date => "getDate"
+            .DayOfWeek => "getDayOfWeek"
+            .Hours => "getHours"
+            .Minutes => "getMinutes"
+            .Seconds => "getSeconds"
+            .Milliseconds => "getMilliseconds"
+        }
+        .Library(g) => library_name(g)
+        .Custom(_) => "function"
+        .Reverse { .. } => "reverse"
+    }
+}
+
+/// What `f` costs beyond evaluating its arguments. Only a search can take longer than producing the
+/// arguments did.
+priv fn call_cost(f: Builtin, args: [Value]) -> u64 {
+    if f is .Contains && args.len() == 2 && args[0] is .String(s) && args[1] is .String(needle) {
+        return (1 + text_cost(s.len())) * (1 + text_cost(needle.len()))
+    }
+    1
+}
+
+priv fn call_builtin(f: Builtin, move args: Vec<Value>) -> Value fails { Fault } {
+    match f {
+        .Add => add_values(move args)?
+        .Subtract | .Multiply | .Divide | .Remainder => arithmetic(f, args)?
+        .Equal => .Bool(args[0].equals(args[1]))
+        .NotEqual => .Bool(!args[0].equals(args[1]))
+        .Less | .LessEqual | .Greater | .GreaterEqual => order_values(f, args)?
+        .Contains | .StartsWith | .EndsWith => match_text(f, args)?
+        .Size => size_of(args)?
+        .Time(field) => time_call(f, field, args)?
+        _ => {
+            if args.len() != 1 { fail no_overload(builtin_name(f), args) }
+            convert(f, args)?
+        }
+    }
+}
+
+priv fn order_values(f: Builtin, args: [Value]) -> Value fails { Fault } {
+    match compare(args[0], args[1]) {
+        .Ordered(o) => .Bool(match f {
+            .Less => o is .Less
+            .LessEqual => !(o is .Greater)
+            .Greater => o is .Greater
+            _ => !(o is .Less)
+        })
+        .Unordered => .Bool(false)
+        .Incomparable => fail no_overload(builtin_name(f), args)
+    }
+}
+
+/// Adds, or concatenates onto the first argument's own buffer.
+priv fn add_values(move args: Vec<Value>) -> Value fails { Fault } {
+    match (args[0], args[1]) {
+        (.Int(x), .Int(y)) => return .Int(x.checked_add(y) ?? fail overflow("int result"))
+        (.Uint(x), .Uint(y)) => return .Uint(x.checked_add(y) ?? fail overflow("uint result"))
+        (.Double(x), .Double(y)) => return .Double(x + y)
+        (.Timestamp(t), .Duration(d)) => return .Timestamp(shift_timestamp(t, d)?)
+        (.Duration(d), .Timestamp(t)) => return .Timestamp(shift_timestamp(t, d)?)
+        (.Duration(x), .Duration(y)) => return .Duration(add_durations(x, y)?)
+        (.String(_), .String(_)) | (.Bytes(_), .Bytes(_)) | (.List(_), .List(_)) => ()
+        _ => fail no_overload("+", args)
+    }
+    let right = args.pop() ?? .Null
+    let left = args.pop() ?? .Null
+    match (move left, move right) {
+        (.String(s), .String(t)) => { s.push(t); .String(move s) }
+        (.Bytes(s), .Bytes(t)) => { s.append_copy(t); .Bytes(move s) }
+        (.List(s), .List(t)) => { s.append_move(move t); .List(move s) }
+        _ => .Null
+    }
+}
+
+priv fn divide_by_zero() -> Fault { Fault { kind: .DivideByZero, detail: "divide by zero" } }
+
+priv fn arithmetic(f: Builtin, args: [Value]) -> Value fails { Fault } {
+    match (args[0], args[1]) {
+        (.Int(x), .Int(y)) => {
+            if (f is .Divide | .Remainder) && y == 0 { fail divide_by_zero() }
+            // The remainder of any int by -1 is 0, though the quotient can overflow.
+            if f is .Remainder && y == -1 { return .Int(0) }
+            let r = try {
+                match f {
+                    .Subtract => x.checked_sub(y)?
+                    .Multiply => x.checked_mul(y)?
+                    .Divide => x.checked_div(y)?
+                    _ => x.checked_rem(y)?
+                }
+            } catch { _ => fail overflow("int result") }
+            .Int(r)
+        }
+        (.Uint(x), .Uint(y)) => {
+            if (f is .Divide | .Remainder) && y == 0 { fail divide_by_zero() }
+            let r = try {
+                match f {
+                    .Subtract => x.checked_sub(y)?
+                    .Multiply => x.checked_mul(y)?
+                    .Divide => x / y
+                    _ => x % y
+                }
+            } catch { _ => fail overflow("uint result") }
+            .Uint(r)
+        }
+        (.Double(x), .Double(y)) => match f {
+            .Subtract => .Double(x - y)
+            .Multiply => .Double(x * y)
+            .Divide => .Double(x / y)
+            _ => fail no_overload("%", args)
+        }
+        (.Timestamp(x), .Timestamp(y)) if f is .Subtract => .Duration(between_timestamps(x, y)?)
+        (.Timestamp(x), .Duration(y)) if f is .Subtract => .Timestamp(unshift_timestamp(x, y)?)
+        (.Duration(x), .Duration(y)) if f is .Subtract => .Duration(subtract_durations(x, y)?)
+        _ => fail no_overload(builtin_name(f), args)
+    }
+}
+
+/// Applies unary minus `count` times.
+priv fn negate(v: Value, count: u64) -> Value fails { Fault } {
+    match v {
+        .Int(x) => {
+            if x == std.i64.MIN { fail overflow("int result") }
+            .Int(if count % 2 == 1 { -x } else { x })
+        }
+        .Double(x) => .Double(if count % 2 == 1 { -x } else { x })
+        _ => fail no_overload("-", [v.clone()])
+    }
+}
+
+priv fn size_of(args: [Value]) -> Value fails { Fault } {
+    if args.len() == 1 {
+        if count_items(args[0]) is .Some(n) { return .Int(n.to_i64()) }
+    }
+    fail no_overload("size", args)
+}
+
+/// What `size` gives for `v`: code points for a string, and bytes, elements or entries.
+priv fn count_items(v: Value) -> Option<u64> {
+    match v {
+        .String(s) => .Some(count_code_points(s))
+        .Bytes(b) => .Some(b.len())
+        .List(items) => .Some(items.len())
+        .Map(m) => .Some(m.entries.len())
+        _ => .None
+    }
+}
+
+priv fn count_code_points(s: str) -> u64 {
+    let n: u64 = 0
+    for i in 0..s.len() { if s.byte(i) & 0xc0 != 0x80 { n += 1 } }
+    n
+}
+
+priv fn match_text(f: Builtin, args: [Value]) -> Value fails { Fault } {
+    if args.len() == 2 && args[0] is .String(s) && args[1] is .String(t) {
+        return .Bool(match f {
+            .Contains => s.contains(t)
+            .StartsWith => s.starts_with(t)
+            _ => s.ends_with(t)
+        })
+    }
+    fail no_overload(builtin_name(f), args)
+}
+
+priv fn time_call(f: Builtin, field: TimeField, args: [Value]) -> Value fails { Fault } {
+    if args.len() == 1 && args[0] is .Timestamp(t) { return .Int(timestamp_field(t, field, 0)) }
+    if args.len() == 2 && args[0] is .Timestamp(t) && args[1] is .String(zone) {
+        return .Int(timestamp_field(t, field, parse_zone(zone)?))
+    }
+    if args.len() == 1 && args[0] is .Duration(d) && duration_field(d, field) is .Some(n) { return .Int(n) }
+    fail no_overload(builtin_name(f), args)
+}
+
+/// The type conversions, all of one argument.
+priv fn convert(f: Builtin, args: [Value]) -> Value fails { Fault } {
+    let v = args[0]
+    match f {
+        .ToDyn => v.clone()
+        .ToType => .Type(type_name(v))
+        .ToInt => .Int(to_int(v, args)?)
+        .ToUint => .Uint(to_uint(v, args)?)
+        .ToDouble => .Double(to_double(v, args)?)
+        .ToString => .String(to_text(v, args)?)
+        .ToBytes => match v {
+            .Bytes(b) => .Bytes(b.clone())
+            .String(s) => .Bytes(std.bytes.of_str(s))
+            _ => fail no_overload("bytes", args)
+        }
+        .ToBool => match v {
+            .Bool(b) => .Bool(b)
+            .String(s) => .Bool(parse_bool(s) ?? fail cannot_convert("string", "bool"))
+            _ => fail no_overload("bool", args)
+        }
+        .ToDuration => match v {
+            .Duration(d) => .Duration(d)
+            .String(s) => .Duration(parse_duration(s)?)
+            _ => fail no_overload("duration", args)
+        }
+        .ToTimestamp => match v {
+            .Timestamp(t) => .Timestamp(t)
+            .String(s) => .Timestamp(parse_timestamp(s)?)
+            .Int(n) => {
+                if n < MIN_TIMESTAMP || n > MAX_TIMESTAMP { fail out_of_range("timestamp") }
+                .Timestamp(new_timestamp(n, 0)?)
+            }
+            _ => fail no_overload("timestamp", args)
+        }
+        _ => fail no_overload(builtin_name(f), args)
+    }
+}
+
+priv fn to_int(v: Value, args: [Value]) -> i64 fails { Fault } {
+    match v {
+        .Int(n) => n
+        .Uint(n) => if n > std.i64.MAX.to_u64() { fail out_of_range("int") } else { n.to_i64() }
+        // The spec leaves out both ends of the range. NaN fails the comparison too.
+        .Double(d) => if d > -TWO_63 && d < TWO_63 { d.to_i64() } else { fail out_of_range("int") }
+        .String(s) => std.num.parse_i64(s) ?? fail cannot_convert("string", "int")
+        .Timestamp(t) => t.seconds
+        _ => fail no_overload("int", args)
+    }
+}
+
+priv fn to_uint(v: Value, args: [Value]) -> u64 fails { Fault } {
+    match v {
+        .Uint(n) => n
+        .Int(n) => if n < 0 { fail out_of_range("uint") } else { n.to_u64() }
+        .Double(d) => if d >= 0.0 && d < TWO_64 { d.to_u64() } else { fail out_of_range("uint") }
+        .String(s) => {
+            if s.starts_with("+") { fail cannot_convert("string", "uint") }
+            std.num.parse_u64(s) ?? fail cannot_convert("string", "uint")
+        }
+        _ => fail no_overload("uint", args)
+    }
+}
+
+priv fn to_double(v: Value, args: [Value]) -> f64 fails { Fault } {
+    match v {
+        .Double(d) => d
+        .Int(n) => n.to_f64()
+        .Uint(n) => n.to_f64()
+        .String(s) => {
+            let d = std.num.parse_f64(s) ?? fail cannot_convert("string", "double")
+            // Digits that round to infinity are out of range; the word "inf" is not.
+            if d.is_infinite() && has_digit(s) { fail out_of_range("double") }
+            d
+        }
+        _ => fail no_overload("double", args)
+    }
+}
+
+priv fn to_text(v: Value, args: [Value]) -> str fails { Fault } {
+    match v {
+        .String(s) => s.clone()
+        .Bool(b) => if b { "true" } else { "false" }
+        .Int(n) => "$n"
+        .Uint(n) => "$n"
+        .Double(d) => show_double(d)
+        .Bytes(b) => b.to_str() ?? fail cannot_convert("bytes", "string")
+        .Timestamp(t) => show_timestamp(t)
+        .Duration(d) => show_duration(d)
+        .Ip(a) => ip_text(a)
+        .Cidr(r) => r.text()
+        _ => fail no_overload("string", args)
+    }
+}
+
+priv fn has_digit(s: str) -> bool { run_end(s, 0) { b => !is_digit(b) } < s.len() }
+
+/// The shortest digits that read back as `d`, without a trailing `.0`: `string(2.0)` is `"2"`.
+priv fn show_double(d: f64) -> str {
+    let text = "$d"
+    if text.ends_with(".0") { text[0..text.len() - 2].clone() } else { text }
+}
+
+/// The spellings that Go's `strconv.ParseBool`, and so cel-go, accepts.
+priv fn parse_bool(s: str) -> Option<bool> {
+    match s {
+        "1" | "t" | "T" | "true" | "TRUE" | "True" => .Some(true)
+        "0" | "f" | "F" | "false" | "FALSE" | "False" => .Some(false)
+        _ => .None
+    }
+}

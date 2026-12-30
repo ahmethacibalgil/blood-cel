@@ -1,0 +1,408 @@
+/// The strings library: searching, slicing, joining and `format`. Positions count code points.
+namespace cel
+
+/// Takes `cost` from the budget before the work it pays for is done.
+priv fn spend(mut left: u64, cost: u64) -> () fails { Fault } {
+    if cost > left {
+        left = 0
+        fail Fault { kind: .CostExceeded, detail: "evaluation cost limit exceeded" }
+    }
+    left -= cost
+}
+
+priv fn bad_position() -> Fault { Fault { kind: .IndexOutOfBounds, detail: "string position is out of range" } }
+
+/// The byte offset of code point `n`, or `.None` past the end. `n` may be the length.
+priv fn offset_of(s: str, n: i64) -> Option<u64> {
+    if n < 0 { return .None }
+    let seen: i64 = 0
+    for i in 0..s.len() {
+        if s.byte(i) & 0xc0 != 0x80 {
+            if seen == n { return .Some(i) }
+            seen += 1
+        }
+    }
+    if seen == n { .Some(s.len()) } else { .None }
+}
+
+/// `reverse`, for whichever of strings and lists have their library on.
+priv fn reverse_value(strings: bool, lists: bool, move args: Vec<Value>, mut left: u64) -> Value fails { Fault } {
+    if args.len() == 1 && lists && args[0] is .List(items) {
+        spend(mut left, items.len())?
+        let .List(owned) = args.pop() ?? .Null else { return .Null }
+        owned.reverse()
+        return .List(move owned)
+    }
+    if args.len() == 1 && strings && args[0] is .String(s) {
+        spend(mut left, 1 + s.len() / 4)?
+        let out = ""
+        let end = s.len()
+        while end > 0 {
+            let start = s.floor_char_boundary(end - 1)
+            out.push(s[start..end])
+            end = start
+        }
+        return .String(out)
+    }
+    fail no_overload("reverse", args)
+}
+
+priv fn string_call(f: LibraryFn, args: [Value], mut left: u64) -> Value fails { Fault } {
+    let what = library_name(f)
+    if f is .Join { return join_strings(args, mut left)? }
+    if args.len() == 0 || !(args[0] is .String(_)) { fail no_overload(what, args) }
+    let .String(s) = args[0] else { return .Null }
+    spend(mut left, 1 + 2 * text_cost(s.len()))?
+    match f {
+        .LowerAscii | .UpperAscii | .Trim | .Quote if args.len() != 1 => fail no_overload(what, args)
+        .LowerAscii => .String(std.text.ascii_lower_str(s))
+        .UpperAscii => .String(std.text.ascii_upper_str(s))
+        .Trim => .String(trim_spaces(s))
+        .Quote => {
+            spend(mut left, text_cost(s.len()))?
+            .String(quote_text(s))
+        }
+        .CharAt => {
+            if args.len() != 2 { fail no_overload(what, args) }
+            let .Int(n) = args[1] else { fail no_overload(what, args) }
+            let at = offset_of(s, n) ?? fail bad_position()
+            if at == s.len() { return .String("") }
+            .String(s[at..at + std.text.scalar_len(s.byte(at))].clone())
+        }
+        .Substring => {
+            if args.len() < 2 || args.len() > 3 { fail no_overload(what, args) }
+            let .Int(start) = args[1] else { fail no_overload(what, args) }
+            let to = s.len()
+            if args.len() == 3 {
+                let .Int(end) = args[2] else { fail no_overload(what, args) }
+                to = offset_of(s, end) ?? fail bad_position()
+            }
+            let from = offset_of(s, start) ?? fail bad_position()
+            if to < from { fail bad_position() }
+            .String(s[from..to].clone())
+        }
+        .IndexOf | .LastIndexOf => find_text(f, s, args, mut left)?
+        .Replace => replace_text(s, args, mut left)?
+        .Split => split_text(s, args, mut left)?
+        .Format => {
+            if args.len() != 2 { fail no_overload(what, args) }
+            let .List(items) = args[1] else { fail no_overload(what, args) }
+            .String(format_text(s, items, mut left)?)
+        }
+        _ => fail no_overload(what, args)
+    }
+}
+
+/// Strips Unicode white space from both ends.
+priv fn trim_spaces(s: str) -> str {
+    let from = s.len()
+    let to: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        let n = std.text.scalar_len(s.byte(i))
+        if !std.text.is_whitespace(s.decode_char(i).c) {
+            from = std.num.min(from, i)
+            to = i + n
+        }
+        i += n
+    }
+    if from >= to { "" } else { s[from..to].clone() }
+}
+
+priv fn quote_text(s: str) -> str {
+    let out = "\""
+    let from: u64 = 0
+    for i in 0..s.len() {
+        let escape = match s.byte(i) {
+            7 => r"\a"
+            8 => r"\b"
+            9 => r"\t"
+            10 => r"\n"
+            11 => r"\v"
+            12 => r"\f"
+            13 => r"\r"
+            '"' => "\\\""
+            '\\' => r"\\"
+            _ => ""
+        }
+        if escape.len() > 0 {
+            out.push(s[from..i])
+            out.push(escape)
+            from = i + 1
+        }
+    }
+    out.push(s[from..s.len()])
+    out.push("\"")
+    out
+}
+
+/// `indexOf` and `lastIndexOf`, with an optional position to start from or to start at last.
+priv fn find_text(f: LibraryFn, s: str, args: [Value], mut left: u64) -> Value fails { Fault } {
+    if args.len() < 2 || args.len() > 3 { fail no_overload(library_name(f), args) }
+    let .String(needle) = args[1] else { fail no_overload(library_name(f), args) }
+    let size = count_code_points(s).to_i64()
+    let limit = if f is .IndexOf { 0 } else { size }
+    if args.len() == 3 {
+        let .Int(n) = args[2] else { fail no_overload(library_name(f), args) }
+        // cel-go accepts a position past the end; the conformance suite asks for an error.
+        if n < 0 || n > size { fail bad_position() }
+        // As in cel-go, even for `lastIndexOf`, where a shorter needle could still fit before it.
+        if n == size && needle.len() > 0 { return .Int(-1) }
+        limit = n
+    }
+    if needle.len() == 0 { return .Int(limit) }
+    // Searching can be quadratic, as in `contains`.
+    spend(mut left, (1 + text_cost(s.len())) * (1 + text_cost(needle.len())))?
+    let at = offset_of(s, limit) ?? s.len()
+    let found = if f is .IndexOf {
+        s.find_from(needle, at) ?? return .Int(-1)
+    } else {
+        // A match may start at `at` and no later, so it ends at most this far on.
+        let end = s.floor_char_boundary(std.num.min(s.len(), at + needle.len()))
+        s[0..end].rfind(needle) ?? return .Int(-1)
+    }
+    .Int(count_code_points(s[0..found]).to_i64())
+}
+
+/// The third argument of `replace` and the second of `split`: how many at most, or no limit.
+priv fn read_count(args: [Value], at: u64) -> Option<u64> {
+    if args.len() <= at { return .Some(std.u64.MAX) }
+    let .Int(n) = args[at] else { return .None }
+    .Some(if n < 0 { std.u64.MAX } else { n.to_u64() })
+}
+
+priv fn replace_text(s: str, args: [Value], mut left: u64) -> Value fails { Fault } {
+    if args.len() < 3 || args.len() > 4 { fail no_overload("replace", args) }
+    let .String(from) = args[1] else { fail no_overload("replace", args) }
+    let .String(to) = args[2] else { fail no_overload("replace", args) }
+    let count = read_count(args, 3) ?? fail no_overload("replace", args)
+    spend(mut left, (1 + text_cost(s.len())) * (1 + text_cost(from.len())))?
+    let out = ""
+    let at: u64 = 0
+    while count > 0 {
+        let hit = if from.len() == 0 { at } else { s.find_from(from, at) ?? break }
+        // An empty pattern matches before every code point and at the end.
+        let next = if from.len() > 0 {
+            hit + from.len()
+        } else if hit < s.len() {
+            hit + std.text.scalar_len(s.byte(hit))
+        } else {
+            hit
+        }
+        spend(mut left, 1 + text_cost(to.len()))?
+        out.push(s[at..hit])
+        out.push(to)
+        if from.len() == 0 { out.push(s[hit..next]) }
+        count -= 1
+        at = next
+        if from.len() == 0 && hit == s.len() { break }
+    }
+    out.push(s[at..s.len()])
+    .String(out)
+}
+
+priv fn split_text(s: str, args: [Value], mut left: u64) -> Value fails { Fault } {
+    if args.len() < 2 || args.len() > 3 { fail no_overload("split", args) }
+    let .String(by) = args[1] else { fail no_overload("split", args) }
+    let count = read_count(args, 2) ?? fail no_overload("split", args)
+    spend(mut left, (1 + text_cost(s.len())) * (1 + text_cost(by.len())))?
+    let out: Vec<Value> = []
+    if count == 0 || (by.len() == 0 && s.len() == 0) { return .List(move out) }
+    let at: u64 = 0
+    while count > 1 {
+        let (hit, next) = if by.len() > 0 {
+            let hit = s.find_from(by, at) ?? break
+            (hit, hit + by.len())
+        } else {
+            // Every code point by itself.
+            let end = at + std.text.scalar_len(s.byte(at))
+            if end >= s.len() { break }
+            (end, end)
+        }
+        spend(mut left, 1 + text_cost(hit - at))?
+        out.push(.String(s[at..hit].clone()))
+        at = next
+        count -= 1
+    }
+    out.push(.String(s[at..s.len()].clone()))
+    .List(move out)
+}
+
+priv fn join_strings(args: [Value], mut left: u64) -> Value fails { Fault } {
+    let separator = ""
+    if args.len() == 2 {
+        let .String(s) = args[1] else { fail no_overload("join", args) }
+        separator = s.clone()
+    }
+    if args.len() == 0 || args.len() > 2 { fail no_overload("join", args) }
+    let .List(items) = args[0] else { fail no_overload("join", args) }
+    let out = ""
+    for i in 0..items.len() {
+        let .String(s) = items[i] else { fail no_overload("join element", [type_only(items[i])]) }
+        spend(mut left, 1 + text_cost(separator.len() + s.len()))?
+        if i > 0 { out.push(separator) }
+        out.push(s)
+    }
+    .String(out)
+}
+
+priv fn bad_format(why: str) -> Fault { Fault { kind: .InvalidArgument, detail: "format: $why" } }
+
+/// The most digits after the point that a clause may ask for, as in cel-go.
+priv const MAX_PRECISION: u64 = 100
+
+/// `format`: printf-style clauses `%s %d %f %e %b %x %X %o` and `%%`.
+priv fn format_text(s: str, items: [Value], mut left: u64) -> str fails { Fault } {
+    let out = ""
+    let used: u64 = 0
+    let i: u64 = 0
+    let copied: u64 = 0
+    while i < s.len() {
+        if s.byte(i) != '%' {
+            i += 1
+            continue
+        }
+        out.push(s[copied..i])
+        i += 1
+        if peek(s, i) == '%' {
+            // Copied along with what follows.
+            copied = i
+            i += 1
+            continue
+        }
+        let places: u64 = 6
+        if peek(s, i) == '.' {
+            let end = run_end(s, i + 1) { b => is_digit(b) }
+            places = std.num.parse_u64(s[i + 1..end]) ?? fail bad_format("a precision needs a number")
+            if places > MAX_PRECISION { fail bad_format("a precision is at most 100") }
+            i = end
+        }
+        if i >= s.len() { fail bad_format("a clause is unfinished") }
+        let clause = s.byte(i)
+        if used >= items.len() {
+            fail Fault { kind: .IndexOutOfBounds, detail: "format: there are more clauses than values" }
+        }
+        format_clause(clause, places, items[used], mut out, mut left)?
+        used += 1
+        i += 1
+        copied = i
+    }
+    out.push(s[copied..s.len()])
+    out
+}
+
+priv fn format_clause(clause: u8, places: u64, v: Value, mut out: str, mut left: u64) -> () fails { Fault } {
+    match clause {
+        's' => return format_value(v, mut out, mut left)?
+        'd' | 'f' | 'e' | 'b' | 'x' | 'X' | 'o' => ()
+        _ => fail bad_format("a clause has an unknown letter")
+    }
+    spend(mut left, 1)?
+    let what = "%${std.text.from_scalar(clause.to_u32())}"
+    match v {
+        .Double(x) => {
+            // Printing every digit of a double takes a while.
+            spend(mut left, 100)?
+            match clause {
+                'd' => out.push(plain_text(x))
+                'f' => out.push(fixed_text(x, places))
+                'e' => out.push(scientific_text(x, places))
+                _ => fail no_overload(what, [v.clone()])
+            }
+        }
+        .Int(_) | .Uint(_) => {
+            let (negative, size): (bool, u64) = match v {
+                .Int(n) => (n < 0, n.unsigned_abs())
+                .Uint(n) => (false, n)
+                _ => (false, 0)
+            }
+            if clause == 'f' || clause == 'e' {
+                spend(mut left, 100)?
+                let x = if v is .Int(n) { n.to_f64() } else { size.to_f64() }
+                out.push(if clause == 'f' { fixed_text(x, places) } else { scientific_text(x, places) })
+                return
+            }
+            if negative { out.push("-") }
+            match clause {
+                'd' => push_radix(mut out, size, 10, false)
+                'b' => push_radix(mut out, size, 2, false)
+                'o' => push_radix(mut out, size, 8, false)
+                _ => push_radix(mut out, size, 16, clause == 'X')
+            }
+        }
+        .Bool(b) if clause == 'b' => out.push(if b { "1" } else { "0" })
+        .String(s) if clause == 'x' || clause == 'X' => push_hex(mut out, std.bytes.of_str(s), clause == 'X', mut left)?
+        .Bytes(b) if clause == 'x' || clause == 'X' => push_hex(mut out, b, clause == 'X', mut left)?
+        _ => fail no_overload(what, [type_only(v)])
+    }
+}
+
+priv fn hex_digit(d: u64, upper: bool) -> u8 {
+    if d < 10 { '0' + d.to_u8() } else if upper { 'A' + (d - 10).to_u8() } else { 'a' + (d - 10).to_u8() }
+}
+
+priv fn push_radix(mut out: str, n: u64, radix: u64, upper: bool) {
+    let digits: Vec<u8> = []
+    let rest = n
+    while true {
+        digits.push(hex_digit(rest % radix, upper))
+        rest /= radix
+        if rest == 0 { break }
+    }
+    for i in 0..digits.len() { out.push_byte(digits[digits.len() - 1 - i] & 127) }
+}
+
+priv fn push_hex(mut out: str, bytes: [u8], upper: bool, mut left: u64) -> () fails { Fault } {
+    spend(mut left, 1 + text_cost(2 * bytes.len()))?
+    for b in bytes {
+        out.push_byte(hex_digit((b >> 4).to_u64(), upper) & 127)
+        out.push_byte(hex_digit((b & 15).to_u64(), upper) & 127)
+    }
+}
+
+/// `%s`: any value, with lists and maps spelled out and map keys sorted as text.
+priv fn format_value(v: Value, mut out: str, mut left: u64) -> () fails { Fault } {
+    spend(mut left, 1)?
+    match v {
+        .Null => out.push("null")
+        .Double(x) => {
+            spend(mut left, 20)?
+            out.push(plain_text(x))
+        }
+        .Type(name) => out.push(name)
+        .String(s) => {
+            spend(mut left, text_cost(s.len()))?
+            out.push(s)
+        }
+        .Bytes(b) => {
+            spend(mut left, text_cost(b.len()))?
+            out.push(b.to_str() ?? fail bad_format("bytes are not UTF-8"))
+        }
+        .List(items) => {
+            out.push("[")
+            for i in 0..items.len() {
+                if i > 0 { out.push(", ") }
+                format_value(items[i], mut out, mut left)?
+            }
+            out.push("]")
+        }
+        .Map(m) => {
+            let keys: Vec<(str, u64)> = []
+            for i in 0..m.entries.len() {
+                let text = ""
+                format_value(m.entries[i].key, mut text, mut left)?
+                keys.push((text, i))
+            }
+            keys.sort_by { (a: (str, u64), b: (str, u64)) -> Ordering => a.0.cmp(b.0) }
+            out.push("{")
+            for i in 0..keys.len() {
+                if i > 0 { out.push(", ") }
+                out.push(keys[i].0)
+                out.push(": ")
+                format_value(m.entries[keys[i].1].value, mut out, mut left)?
+            }
+            out.push("}")
+        }
+        _ => out.push(to_text(v, [type_only(v)])?)
+    }
+}

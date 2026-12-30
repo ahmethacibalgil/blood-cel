@@ -1,0 +1,517 @@
+/// Types while checking: a flat store of them, matching with type variables, and joining.
+///
+/// Every step is paid for out of one budget. Types share parts, so that a short expression can
+/// describe a type which is exponentially large when written out; the budget is what stops work on it.
+namespace cel
+
+/// A type in `Types.nodes`. Parts are indexes into the same store.
+@derive(Copy, Eq, Show)
+priv enum Shape {
+    Dyn, Null, Bool, Int, Uint, Double, String, Bytes, Timestamp, Duration, Ip, Cidr
+    List(u64)
+    Map(u64, u64)
+    Optional(u64)
+    TypeOf(u64)
+    /// The index of the name, then where its parameters start and how many there are.
+    Named(u64, u64, u64)
+    /// A type that isn't known yet, by its index in `Types.bindings`.
+    Var(u64)
+}
+
+/// Where `new_types` puts the types without parts.
+priv const DYN: u64 = 0
+priv const NULL: u64 = 1
+priv const BOOL: u64 = 2
+priv const INT: u64 = 3
+priv const UINT: u64 = 4
+priv const DOUBLE: u64 = 5
+priv const STRING: u64 = 6
+priv const BYTES: u64 = 7
+priv const TIMESTAMP: u64 = 8
+priv const DURATION: u64 = 9
+priv const IP: u64 = 10
+priv const CIDR: u64 = 11
+
+/// In `Types.bindings`: nothing known yet.
+priv const UNBOUND: u64 = std.u64.MAX
+
+/// How deep a type may nest. Matching and joining recurse this far.
+priv const MAX_TYPE_DEPTH: u64 = 200
+
+priv struct Types {
+    nodes: Vec<Shape>
+    /// The names and parameters of `Shape.Named`.
+    names: Vec<str>
+    parts: Vec<u64>
+    /// What each type variable stands for, or `UNBOUND`.
+    bindings: Vec<u64>
+    /// The bindings that the current attempt has changed, with what they were.
+    undo: Vec<(u64, u64)>
+    /// Variables from here on belong to the signature being tried.
+    fresh_from: u64
+    /// Steps left.
+    left: u64
+}
+
+priv fn new_types(budget: u64) -> Types {
+    Types {
+        nodes: [.Dyn, .Null, .Bool, .Int, .Uint, .Double, .String, .Bytes, .Timestamp, .Duration, .Ip, .Cidr],
+        names: [], parts: [], bindings: [], undo: [], fresh_from: UNBOUND, left: budget,
+    }
+}
+
+/// Pays for one step `depth` levels inside a type.
+priv fn pay(mut t: Types, depth: u64) -> () fails { Fault } {
+    if t.left == 0 { fail Fault { kind: .CostExceeded, detail: "type checking cost limit exceeded" } }
+    t.left -= 1
+    if depth >= MAX_TYPE_DEPTH { fail Fault { kind: .NestingTooDeep, detail: "a type nests too deeply" } }
+}
+
+priv fn add_type(mut t: Types, shape: Shape) -> u64 {
+    t.nodes.push(shape)
+    t.nodes.len() - 1
+}
+
+/// A type variable that nothing is known about.
+priv fn new_variable(mut t: Types) -> u64 {
+    t.bindings.push(UNBOUND)
+    add_type(mut t, .Var(t.bindings.len() - 1))
+}
+
+/// Follows type variables to what they stand for: a type, or a variable without a binding.
+priv fn resolve(mut t: Types, id: u64) -> u64 fails { Fault } {
+    let at = id
+    while t.nodes[at] is .Var(v) && t.bindings[v] != UNBOUND {
+        pay(mut t, 0)?
+        at = t.bindings[v]
+    }
+    at
+}
+
+priv fn bind_variable(mut t: Types, v: u64, to: u64) {
+    t.undo.push((v, t.bindings[v]))
+    t.bindings[v] = to
+}
+
+/// Undoes the bindings since `mark`, a former length of `undo`.
+priv fn roll_back(mut t: Types, mark: u64) {
+    while t.undo.len() > mark {
+        let (v, before) = t.undo[t.undo.len() - 1]
+        t.bindings[v] = before
+        t.undo.truncate(t.undo.len() - 1)
+    }
+}
+
+/// Whether variable `v` is part of `id`. Binding it to such a type would make the type infinite.
+priv fn occurs(mut t: Types, v: u64, id: u64, depth: u64) -> bool fails { Fault } {
+    pay(mut t, depth)?
+    match t.nodes[id] {
+        .Var(w) => {
+            if w == v { return true }
+            let end = resolve(mut t, id)?
+            if t.nodes[end] is .Var(u) { u == v } else { occurs(mut t, v, end, depth + 1)? }
+        }
+        .List(x) | .Optional(x) | .TypeOf(x) => occurs(mut t, v, x, depth + 1)?
+        .Map(k, x) => occurs(mut t, v, k, depth + 1)? || occurs(mut t, v, x, depth + 1)?
+        .Named(_, from, count) => for i in from..from + count {
+            if occurs(mut t, v, t.parts[i], depth + 1)? { break true }
+        } else { false }
+        _ => false
+    }
+}
+
+/// Whether `id` mentions a variable of the signature being tried.
+priv fn has_fresh(mut t: Types, id: u64, depth: u64) -> bool fails { Fault } {
+    pay(mut t, depth)?
+    match t.nodes[id] {
+        .Var(v) => v >= t.fresh_from
+        .List(x) | .Optional(x) | .TypeOf(x) => has_fresh(mut t, x, depth + 1)?
+        .Map(k, x) => has_fresh(mut t, k, depth + 1)? || has_fresh(mut t, x, depth + 1)?
+        .Named(_, from, count) => for i in from..from + count {
+            if has_fresh(mut t, t.parts[i], depth + 1)? { break true }
+        } else { false }
+        _ => false
+    }
+}
+
+/// Makes the signature's variables in `id` dyn, because a dyn argument was given for it. Variables
+/// from elsewhere in the expression keep what is known about them.
+priv fn widen(mut t: Types, id: u64, depth: u64) -> () fails { Fault } {
+    pay(mut t, depth)?
+    match t.nodes[id] {
+        .Var(v) => { if v >= t.fresh_from { bind_variable(mut t, v, DYN) } }
+        .List(x) | .Optional(x) | .TypeOf(x) => widen(mut t, x, depth + 1)?
+        .Map(k, x) => {
+            widen(mut t, k, depth + 1)?
+            widen(mut t, x, depth + 1)?
+        }
+        .Named(_, from, count) => { for i in from..from + count { widen(mut t, t.parts[i], depth + 1)? } }
+        _ => ()
+    }
+}
+
+/// Whether `null` is allowed where this type is wanted. The spec keeps this for old expressions, and
+/// it is the one place other than dyn where a checked expression can meet a value of another type.
+priv fn is_nullable(s: Shape) -> bool {
+    s is .Null | .Timestamp | .Duration | .Ip | .Cidr | .Optional(_) | .Named(_, _, _)
+}
+
+/// Whether a value of type `from` can be used where `to` is wanted. Learns what type variables stand
+/// for on the way, also when the answer is no: `attempt` undoes that.
+priv fn assign(mut t: Types, from: u64, to: u64, depth: u64) -> bool fails { Fault } {
+    pay(mut t, depth)?
+    if from == to { return true }
+    if t.nodes[to] is .Var(_) {
+        // Of variables that stand for each other, the last one has the type.
+        let last = to
+        while t.nodes[last] is .Var(v) && t.bindings[v] != UNBOUND && t.nodes[t.bindings[v]] is .Var(_) {
+            pay(mut t, 0)?
+            last = t.bindings[v]
+        }
+        if t.nodes[last] is .Var(v) { return assign_to_variable(mut t, from, v, last, depth)? }
+    }
+    if t.nodes[from] is .Var(w) {
+        if t.bindings[w] != UNBOUND { return assign(mut t, resolve(mut t, from)?, to, depth + 1)? }
+        if occurs(mut t, w, to, depth + 1)? { return false }
+        bind_variable(mut t, w, to)
+        return true
+    }
+    match (t.nodes[from], t.nodes[to]) {
+        (.Dyn, _) => {
+            widen(mut t, to, depth)?
+            true
+        }
+        (_, .Dyn) => true
+        (.Null, b) => is_nullable(b)
+        (a, .Null) => is_nullable(a)
+        (.List(a), .List(b)) => assign(mut t, a, b, depth + 1)?
+        (.Optional(a), .Optional(b)) => assign(mut t, a, b, depth + 1)?
+        (.Map(k, a), .Map(l, b)) => assign(mut t, k, l, depth + 1)? && assign(mut t, a, b, depth + 1)?
+        (.Named(name, first, count), .Named(other, second, size)) => {
+            if t.names[name] != t.names[other] || count != size { return false }
+            for i in 0..count {
+                if !assign(mut t, t.parts[first + i], t.parts[second + i], depth + 1)? { break false }
+            } else { true }
+        }
+        (.TypeOf(a), .TypeOf(b)) => {
+            // Any type value fits any other, unless a signature asks for one of a certain form.
+            let mark = t.undo.len()
+            if assign(mut t, a, b, depth + 1)? { return true }
+            roll_back(mut t, mark)
+            !has_fresh(mut t, b, depth + 1)?
+        }
+        (a, b) => a == b
+    }
+}
+
+/// `assign` where `to` is variable `v`.
+priv fn assign_to_variable(mut t: Types, from: u64, v: u64, to: u64, depth: u64) -> bool fails { Fault } {
+    let known = t.bindings[v]
+    if known == UNBOUND {
+        let end = resolve(mut t, from)?
+        if end == to || t.nodes[end] == t.nodes[to] { return true }
+        if t.nodes[end] is .Var(w) && w > v {
+            // The older variable stays free, which keeps chains of variables short.
+            bind_variable(mut t, w, to)
+            return true
+        }
+        if occurs(mut t, v, end, depth + 1)? { return false }
+        bind_variable(mut t, v, end)
+        return true
+    }
+    if !assign(mut t, from, known, depth + 1)? { return false }
+    // A dyn value says nothing new about a type from elsewhere in the expression.
+    if v < t.fresh_from && t.nodes[resolve(mut t, from)?] is .Dyn { return true }
+    let joined = join(mut t, from, known, depth + 1)?
+    if joined != known && !occurs(mut t, v, joined, depth + 1)? { bind_variable(mut t, v, joined) }
+    true
+}
+
+/// The least general type that both `a` and `b` fit, for types where one was assigned to the other.
+/// Parts that don't fit become dyn. Gives `b` itself when that is general enough.
+priv fn join(mut t: Types, a: u64, b: u64, depth: u64) -> u64 fails { Fault } {
+    pay(mut t, depth)?
+    if a == b { return b }
+    let (x, y) = (resolve(mut t, a)?, resolve(mut t, b)?)
+    if x == y { return b }
+    match (t.nodes[x], t.nodes[y]) {
+        (_, .Dyn) => b
+        (.Dyn, _) => DYN
+        (.Var(_), _) => b
+        (_, .Var(_)) => a
+        (.Null, s) if is_nullable(s) => b
+        (s, .Null) if is_nullable(s) => a
+        (.List(p), .List(q)) => {
+            let r = join(mut t, p, q, depth + 1)?
+            if r == q { b } else { add_type(mut t, .List(r)) }
+        }
+        (.Optional(p), .Optional(q)) => {
+            let r = join(mut t, p, q, depth + 1)?
+            if r == q { b } else { add_type(mut t, .Optional(r)) }
+        }
+        (.TypeOf(p), .TypeOf(q)) => {
+            let r = join(mut t, p, q, depth + 1)?
+            if r == q { b } else { add_type(mut t, .TypeOf(r)) }
+        }
+        (.Map(k, p), .Map(l, q)) => {
+            let (key, value) = (join(mut t, k, l, depth + 1)?, join(mut t, p, q, depth + 1)?)
+            if key == l && value == q { b } else { add_type(mut t, .Map(key, value)) }
+        }
+        (.Named(name, first, count), .Named(other, second, size)) => {
+            if t.names[name] != t.names[other] || count != size { return DYN }
+            let joined: Vec<u64> = []
+            for i in 0..count { joined.push(join(mut t, t.parts[first + i], t.parts[second + i], depth + 1)?) }
+            add_named(mut t, name, joined)
+        }
+        (p, q) => if p == q { b } else { DYN }
+    }
+}
+
+priv fn add_named(mut t: Types, name: u64, parts: [u64]) -> u64 {
+    let from = t.parts.len()
+    for p in parts { t.parts.push(p) }
+    add_type(mut t, .Named(name, from, parts.len()))
+}
+
+/// Whether two types are the same, looking through type variables.
+priv fn is_same(mut t: Types, a: u64, b: u64, depth: u64) -> bool fails { Fault } {
+    pay(mut t, depth)?
+    let (x, y) = (resolve(mut t, a)?, resolve(mut t, b)?)
+    if x == y { return true }
+    match (t.nodes[x], t.nodes[y]) {
+        (.List(p), .List(q)) => is_same(mut t, p, q, depth + 1)?
+        (.Optional(p), .Optional(q)) => is_same(mut t, p, q, depth + 1)?
+        (.TypeOf(p), .TypeOf(q)) => is_same(mut t, p, q, depth + 1)?
+        (.Map(k, p), .Map(l, q)) => is_same(mut t, k, l, depth + 1)? && is_same(mut t, p, q, depth + 1)?
+        (.Named(name, first, count), .Named(other, second, size)) => {
+            if t.names[name] != t.names[other] || count != size { return false }
+            for i in 0..count {
+                if !is_same(mut t, t.parts[first + i], t.parts[second + i], depth + 1)? { break false }
+            } else { true }
+        }
+        (p, q) => p == q
+    }
+}
+
+/// `id` with every variable replaced by what it stands for. When `finished`, those nothing is known
+/// about become dyn.
+priv fn substitute(mut t: Types, id: u64, finished: bool, depth: u64) -> u64 fails { Fault } {
+    pay(mut t, depth)?
+    let at = resolve(mut t, id)?
+    match t.nodes[at] {
+        .Var(_) => if finished { DYN } else { at }
+        .List(x) => {
+            let y = substitute(mut t, x, finished, depth + 1)?
+            if x == y { at } else { add_type(mut t, .List(y)) }
+        }
+        .Optional(x) => {
+            let y = substitute(mut t, x, finished, depth + 1)?
+            if x == y { at } else { add_type(mut t, .Optional(y)) }
+        }
+        .TypeOf(x) => {
+            let y = substitute(mut t, x, finished, depth + 1)?
+            if x == y { at } else { add_type(mut t, .TypeOf(y)) }
+        }
+        .Map(k, x) => {
+            let key = substitute(mut t, k, finished, depth + 1)?
+            let value = substitute(mut t, x, finished, depth + 1)?
+            if k == key && x == value { at } else { add_type(mut t, .Map(key, value)) }
+        }
+        .Named(name, from, count) => {
+            let parts: Vec<u64> = []
+            for i in from..from + count { parts.push(substitute(mut t, t.parts[i], finished, depth + 1)?) }
+            add_named(mut t, name, parts)
+        }
+        _ => at
+    }
+}
+
+/// The type of a signature's `term`, with its parameters starting at variable `base`.
+priv fn add_term(mut t: Types, term: Term, base: u64) -> u64 {
+    match term {
+        .A => add_type(mut t, .Var(base))
+        .B => add_type(mut t, .Var(base + 1))
+        .Dyn => DYN
+        .Bool => BOOL
+        .Int => INT
+        .Uint => UINT
+        .Double => DOUBLE
+        .String => STRING
+        .Bytes => BYTES
+        .Timestamp => TIMESTAMP
+        .Duration => DURATION
+        .Ip => IP
+        .Cidr => CIDR
+        .ListA => { let a = add_type(mut t, .Var(base)); add_type(mut t, .List(a)) }
+        .ListDyn => add_type(mut t, .List(DYN))
+        .ListBool => add_type(mut t, .List(BOOL))
+        .ListInt => add_type(mut t, .List(INT))
+        .ListUint => add_type(mut t, .List(UINT))
+        .ListDouble => add_type(mut t, .List(DOUBLE))
+        .ListString => add_type(mut t, .List(STRING))
+        .ListBytes => add_type(mut t, .List(BYTES))
+        .ListTimestamp => add_type(mut t, .List(TIMESTAMP))
+        .ListDuration => add_type(mut t, .List(DURATION))
+        .ListListA => { let inner = add_term(mut t, .ListA, base); add_type(mut t, .List(inner)) }
+        .ListOptionalA => { let inner = add_term(mut t, .OptionalA, base); add_type(mut t, .List(inner)) }
+        .MapAB => {
+            let (a, b) = (add_type(mut t, .Var(base)), add_type(mut t, .Var(base + 1)))
+            add_type(mut t, .Map(a, b))
+        }
+        .OptionalA => { let a = add_type(mut t, .Var(base)); add_type(mut t, .Optional(a)) }
+        .OptionalB => { let b = add_type(mut t, .Var(base + 1)); add_type(mut t, .Optional(b)) }
+        .OptionalString => add_type(mut t, .Optional(STRING))
+        .OptionalListA => { let inner = add_term(mut t, .ListA, base); add_type(mut t, .Optional(inner)) }
+        .OptionalMapAB => { let inner = add_term(mut t, .MapAB, base); add_type(mut t, .Optional(inner)) }
+        .TypeA => { let a = add_type(mut t, .Var(base)); add_type(mut t, .TypeOf(a)) }
+    }
+}
+
+/// Whether an argument of shape `s` can't possibly fit `term`, seen from the outside only. Saves the
+/// work of trying.
+priv fn clashes(s: Shape, term: Term) -> bool {
+    if s is .Dyn | .Var(_) { return false }
+    match term {
+        .A | .B | .Dyn => false
+        .Bool => !(s is .Bool)
+        .Int => !(s is .Int)
+        .Uint => !(s is .Uint)
+        .Double => !(s is .Double)
+        .String => !(s is .String)
+        .Bytes => !(s is .Bytes)
+        .Timestamp => !(s is .Timestamp | .Null)
+        .Duration => !(s is .Duration | .Null)
+        .Ip => !(s is .Ip | .Null)
+        .Cidr => !(s is .Cidr | .Null)
+        .MapAB => !(s is .Map(_, _))
+        .OptionalA | .OptionalB | .OptionalString | .OptionalListA | .OptionalMapAB => !(s is .Optional(_) | .Null)
+        .TypeA => !(s is .TypeOf(_))
+        _ => !(s is .List(_))
+    }
+}
+
+/// Tries one overload. Gives the type of its result if `args` fit `parameters`, and forgets what it
+/// learnt if they don't. The signature's variables are those from `t.fresh_from` on.
+priv fn try_overload(mut t: Types, args: [u64], parameters: [u64], result: u64) -> Option<u64> fails { Fault } {
+    t.undo.clear()
+    let fits = for i in 0..args.len() {
+        if !assign(mut t, args[i], parameters[i], 0)? { break false }
+    } else { true }
+    let out: Option<u64> = if fits {
+        .Some(substitute(mut t, result, false, 0)?)
+    } else {
+        roll_back(mut t, 0)
+        .None
+    }
+    t.undo.clear()
+    t.fresh_from = UNBOUND
+    out
+}
+
+/// Puts the result of another fitting overload together with those before: dyn if they differ.
+priv fn merge_results(mut t: Types, before: Option<u64>, next: u64) -> Option<u64> fails { Fault } {
+    match before {
+        .None => .Some(next)
+        .Some(r) => if is_same(mut t, r, next, 0)? { .Some(r) } else { .Some(DYN) }
+    }
+}
+
+/// The type of a call with `args`, or `.None` when no overload takes them.
+priv fn call_type(mut t: Types, overloads: [Overload], args: [u64]) -> Option<u64> fails { Fault } {
+    let out: Option<u64> = .None
+    for o in overloads {
+        pay(mut t, 0)?
+        if o.count != args.len() { continue }
+        let hopeless = for i in 0..args.len() {
+            if clashes(t.nodes[resolve(mut t, args[i])?], term_at(o, i)) { break true }
+        } else { false }
+        if hopeless { continue }
+        let base = t.bindings.len()
+        t.bindings.push(UNBOUND)
+        t.bindings.push(UNBOUND)
+        t.fresh_from = base
+        let parameters: Vec<u64> = []
+        for i in 0..o.count { parameters.push(add_term(mut t, term_at(o, i), base)) }
+        let result = add_term(mut t, o.result, base)
+        if try_overload(mut t, args, parameters, result)? is .Some(r) { out = merge_results(mut t, out, r)? }
+    }
+    out
+}
+
+/// The type of a list with elements of type `before`, if there were any, and then `next`. Elements
+/// that don't fit each other make it dyn.
+priv fn join_element(mut t: Types, before: Option<u64>, next: u64) -> u64 fails { Fault } {
+    let .Some(b) = before else { return next }
+    t.undo.clear()
+    if assign(mut t, b, next, 0)? { return join(mut t, b, next, 0)? }
+    roll_back(mut t, 0)
+    DYN
+}
+
+/// Adds a type that the caller wrote. `names` has the type parameters seen so far, for variables from
+/// `t.fresh_from` on.
+priv fn import_type(mut t: Types, wanted: Type, mut names: Vec<str>, depth: u64) -> u64 fails { Fault } {
+    pay(mut t, depth)?
+    match wanted {
+        .Dyn => DYN
+        .Null => NULL
+        .Bool => BOOL
+        .Int => INT
+        .Uint => UINT
+        .Double => DOUBLE
+        .String => STRING
+        .Bytes => BYTES
+        .Timestamp => TIMESTAMP
+        .Duration => DURATION
+        .Ip => IP
+        .Cidr => CIDR
+        .List(x) => { let y = import_type(mut t, x.view(), mut names, depth + 1)?; add_type(mut t, .List(y)) }
+        .Optional(x) => { let y = import_type(mut t, x.view(), mut names, depth + 1)?; add_type(mut t, .Optional(y)) }
+        .TypeOf(x) => { let y = import_type(mut t, x.view(), mut names, depth + 1)?; add_type(mut t, .TypeOf(y)) }
+        .Map(k, x) => {
+            let key = import_type(mut t, k.view(), mut names, depth + 1)?
+            let value = import_type(mut t, x.view(), mut names, depth + 1)?
+            add_type(mut t, .Map(key, value))
+        }
+        .Named { name, parameters } => {
+            let parts: Vec<u64> = []
+            for p in parameters { parts.push(import_type(mut t, p, mut names, depth + 1)?) }
+            t.names.push(name.clone())
+            add_named(mut t, t.names.len() - 1, parts)
+        }
+        .Parameter(name) => {
+            for i in 0..names.len() { if names[i] == name { return add_type(mut t, .Var(t.fresh_from + i)) } }
+            names.push(name.clone())
+            new_variable(mut t)
+        }
+    }
+}
+
+/// `id` as the caller sees it, with `room` levels written out and `...` for what is deeper.
+priv fn export_type(t: Types, id: u64, room: u64) -> Type {
+    let at = id
+    while t.nodes[at] is .Var(v) && t.bindings[v] != UNBOUND { at = t.bindings[v] }
+    if room == 0 { return .Named { name: "...", parameters: [] } }
+    match t.nodes[at] {
+        .Dyn | .Var(_) => .Dyn
+        .Null => .Null
+        .Bool => .Bool
+        .Int => .Int
+        .Uint => .Uint
+        .Double => .Double
+        .String => .String
+        .Bytes => .Bytes
+        .Timestamp => .Timestamp
+        .Duration => .Duration
+        .Ip => .Ip
+        .Cidr => .Cidr
+        .List(x) => Type.list(export_type(t, x, room - 1))
+        .Optional(x) => Type.optional(export_type(t, x, room - 1))
+        .TypeOf(x) => Type.type_of(export_type(t, x, room - 1))
+        .Map(k, x) => Type.map(export_type(t, k, room - 1), export_type(t, x, room - 1))
+        .Named(name, from, count) => {
+            let parameters: Vec<Type> = [export_type(t, t.parts[i], room - 1) for i in from..from + count]
+            .Named { name: t.names[name].clone(), parameters }
+        }
+    }
+}

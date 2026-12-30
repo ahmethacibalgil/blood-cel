@@ -1,0 +1,546 @@
+/// `matches()`: RE2 patterns on top of `pkg/regex`.
+///
+/// `pkg/regex` compiles a pattern to a table under a fixed budget and never backtracks, so a scan
+/// is linear in the text. Its syntax is close to RE2's but not the same. Patterns are rewritten
+/// where the two disagree, and refused where that isn't possible: an error beats a wrong answer.
+namespace cel
+
+priv fn match_pattern(args: [Value], mut left: u64) -> bool fails { Fault } {
+    if args.len() == 2 && args[0] is .String(s) && args[1] is .String(pattern) {
+        // Compiling takes up to about a millisecond; the scan is one table lookup a byte.
+        spend(mut left, pattern_cost(pattern) + s.len() / 4)?
+        let translated = translate_pattern(pattern, false) ?? fail bad_pattern()
+        if (try regex.Matcher.compile(translated.text, .{})) is .Ok(matcher) && !matcher.uses_pike() {
+            return regex.is_match(matcher, s)
+        }
+        // Too large for a table, or with anchors that a table can't express. Every step of the
+        // pattern may be alive at every byte.
+        spend(mut left, pattern_cost(pattern) + translated.size + (1 + s.len()) * translated.size / SEARCH_UNIT)?
+        let engine = regex.pike_unicode(translated.text) ?? fail bad_pattern()
+        let work = engine.work()
+        return regex.find_first_bytes(engine, mut work, std.bytes.of_str(s), 0) is .Some(_)
+    }
+    fail no_overload("matches", args)
+}
+
+/// What compiling `pattern` costs. A class such as `\pL` has hundreds of ranges to go through.
+priv fn pattern_cost(pattern: str) -> u64 {
+    let classes: u64 = 0
+    for i in 1..pattern.len() {
+        if pattern.byte(i - 1) == '\\' && (pattern.byte(i) == 'p' || pattern.byte(i) == 'P') { classes += 1 }
+    }
+    2000 + 6 * pattern.len() + 200 * classes
+}
+
+priv fn bad_pattern() -> Fault {
+    Fault { kind: .InvalidArgument, detail: "regular expression is invalid, unsupported or too complex" }
+}
+
+/// The members of `\d`, `\w`, `\s` or an ASCII class such as `[:alpha:]`, by its name without the
+/// colons. RE2 keeps them to ASCII; `pkg/regex` doesn't.
+priv fn ascii_class(name: str) -> Option<Vec<(u64, u64)>> {
+    let ranges: Vec<(u64, u64)> = match name {
+        "d" | "digit" => [(0x30, 0x39)]
+        "w" | "word" => [(0x30, 0x39), (0x41, 0x5a), (0x5f, 0x5f), (0x61, 0x7a)]
+        "s" => [(0x09, 0x0a), (0x0c, 0x0d), (0x20, 0x20)]
+        "alnum" => [(0x30, 0x39), (0x41, 0x5a), (0x61, 0x7a)]
+        "alpha" => [(0x41, 0x5a), (0x61, 0x7a)]
+        "ascii" => [(0x00, 0x7f)]
+        "blank" => [(0x09, 0x09), (0x20, 0x20)]
+        "cntrl" => [(0x00, 0x1f), (0x7f, 0x7f)]
+        "graph" => [(0x21, 0x7e)]
+        "lower" => [(0x61, 0x7a)]
+        "print" => [(0x20, 0x7e)]
+        "punct" => [(0x21, 0x2f), (0x3a, 0x40), (0x5b, 0x60), (0x7b, 0x7e)]
+        "space" => [(0x09, 0x0d), (0x20, 0x20)]
+        "upper" => [(0x41, 0x5a)]
+        "xdigit" => [(0x30, 0x39), (0x41, 0x46), (0x61, 0x66)]
+        _ => return .None
+    }
+    .Some(ranges)
+}
+
+/// Writes the members of class `name` as code points. RE2 folds a class first and then takes the
+/// complement, so with `fold` the letters `s` and `k` bring U+017F and U+212A with them, in and out
+/// of the complement.
+priv fn push_class(mut out: std.bytes.Bytes, name: str, negated: bool, fold: bool) -> Option<()> {
+    let folded = fold && (name == "lower" || name == "upper")
+    let ranges = ascii_class(if folded { "alpha" } else { name }) ?? return .None
+    let letters = for r in ranges { if r.0 <= 0x73 && r.1 >= 0x73 { break true } } else { false }
+    if fold && letters {
+        ranges.push((0x17f, 0x17f))
+        ranges.push((0x212a, 0x212a))
+    }
+    if !negated {
+        for r in ranges { push_range(mut out, r.0, r.1) }
+        return .Some(())
+    }
+    let from: u64 = 0
+    for r in ranges {
+        if r.0 > from { push_range(mut out, from, r.0 - 1) }
+        from = r.1 + 1
+    }
+    push_range(mut out, from, MAX_SCALAR)
+    .Some(())
+}
+
+priv const MAX_SCALAR: u64 = 0x10ffff
+
+priv fn push_range(mut out: std.bytes.Bytes, lo: u64, hi: u64) {
+    push_scalar(mut out, lo)
+    if hi > lo {
+        out.push_str("-")
+        push_scalar(mut out, hi)
+    }
+}
+
+/// Writes a code point as `\x{2d}`, which means itself wherever it stands.
+priv fn push_scalar(mut out: std.bytes.Bytes, scalar: u64) {
+    out.push_str("\\x{")
+    let shift: u64 = 24
+    while shift > 0 {
+        shift -= 4
+        if scalar >> shift > 0 || shift == 0 { out.push_byte("0123456789abcdef".byte((scalar >> shift) & 15)) }
+    }
+    out.push_str("}")
+}
+
+/// The code point that a member of a class starts with, and where it ends. `.None` for an escape that
+/// isn't a single character.
+priv fn class_scalar(pattern: str, at: u64) -> Option<(u64, u64)> {
+    if at >= pattern.len() { return .None }
+    if pattern.byte(at) != '\\' {
+        return .Some((pattern.decode_char(at).c.to_u64(), at + std.text.scalar_len(pattern.byte(at))))
+    }
+    if at + 1 == pattern.len() { return .None }
+    let next = pattern.byte(at + 1)
+    let simple: u64 = match next {
+        '0' if !is_digit(peek(pattern, at + 2)) => 0
+        'a' => 0x07
+        't' => 0x09
+        'n' => 0x0a
+        'v' => 0x0b
+        'f' => 0x0c
+        'r' => 0x0d
+        'x' => {
+            let braces = peek(pattern, at + 2) == '{'
+            let from = if braces { at + 3 } else { at + 2 }
+            let end = if braces { run_end(pattern, from) { c => c != '}' } } else { from + 2 }
+            if end > pattern.len() || (braces && end == pattern.len()) || end == from || end > from + 8 { return .None }
+            let scalar: u64 = 0
+            for i in from..end {
+                let digit = hex_value(pattern.byte(i)) ?? return .None
+                scalar = scalar * 16 + digit
+            }
+            if scalar > MAX_SCALAR { return .None }
+            return .Some((scalar, if braces { end + 1 } else { end }))
+        }
+        _ => {
+            if next >= 0x80 || (is_word(next) && next != '_') { return .None }
+            next.to_u64()
+        }
+    }
+    .Some((simple, at + 2))
+}
+
+/// Rewrites the class that starts at `at`, right after its `[`, reading it as RE2 does: every
+/// character stands for itself except `]`, `\`, `-` between two others and `[:name:]`. `names_end` is
+/// where the pattern's last `:]` is. Gives where the class ends.
+priv fn translate_class(mut out: std.bytes.Bytes, pattern: str, at: u64, fold: bool, names_end: u64) -> Option<u64> {
+    out.push_str("[")
+    let i = at
+    if peek(pattern, i) == '^' {
+        out.push_str("^")
+        i += 1
+    }
+    let from = i
+    while i < pattern.len() && (pattern.byte(i) != ']' || i == from) {
+        let next = peek(pattern, i + 1)
+        if pattern.byte(i) == '[' && next == ':' && names_end >= i + 2 {
+            let end = run_end(pattern, i + 2) { c => c == '^' || (c >= 'a' && c <= 'z') }
+            // RE2 reads a class name wherever a ':]' follows, and refuses one it doesn't know.
+            if peek(pattern, end) != ':' || peek(pattern, end + 1) != ']' { return .None }
+            let negated = peek(pattern, i + 2) == '^'
+            push_class(mut out, pattern[if negated { i + 3 } else { i + 2 }..end], negated, fold)?
+            i = end + 2
+            continue
+        }
+        if pattern.byte(i) == '\\' && (next == 'p' || next == 'P') {
+            if peek(pattern, i + 2) >= 0x80 { return .None }
+            let end = i + 3
+            if peek(pattern, i + 2) == '{' { end = run_end(pattern, i + 3) { c => c != '}' } + 1 }
+            if end > pattern.len() { return .None }
+            out.push_str(pattern[i..end])
+            i = end
+            continue
+        }
+        if pattern.byte(i) == '\\' && (next | 0x20 == 'd' || next | 0x20 == 'w' || next | 0x20 == 's') {
+            push_class(mut out, perl_name(next), next < 'a', fold)?
+            i += 2
+            continue
+        }
+        let (lo, end) = class_scalar(pattern, i)?
+        let hi = lo
+        if peek(pattern, end) == '-' && end + 1 < pattern.len() && pattern.byte(end + 1) != ']' {
+            let (last, after) = class_scalar(pattern, end + 1)?
+            if last < lo { return .None }
+            hi = last
+            end = after
+        }
+        push_range(mut out, lo, hi)
+        i = end
+    }
+    if i >= pattern.len() { return .None }
+    out.push_str("]")
+    .Some(i + 1)
+}
+
+/// The class that `\d`, `\w`, `\s` or its upper-case complement is about.
+priv fn perl_name(letter: u8) -> str { match letter | 0x20 { 'd' => "d", 'w' => "w", _ => "s" } }
+
+/// Whether `i` is on after the flags at `at`, right behind a `(?`, and where the `:` or `)` after them
+/// is.
+priv fn read_flags(pattern: str, at: u64, fold: bool) -> (bool, u64) {
+    let (on, i, out) = (true, at, fold)
+    while i < pattern.len() && pattern.byte(i) != ':' && pattern.byte(i) != ')' {
+        if pattern.byte(i) == '-' { on = false }
+        if pattern.byte(i) == 'i' { out = on }
+        i += 1
+    }
+    (out, i)
+}
+
+/// The end of the repeat operator at `at`: `*`, `+`, `?`, `{n}`, `{n,}` or `{n,m}`. As in RE2, a count with
+/// a leading zero makes the braces plain text.
+priv fn repeat_end(pattern: str, at: u64) -> Option<u64> {
+    let b = pattern.byte(at)
+    if b == '*' || b == '+' || b == '?' { return .Some(at + 1) }
+    if b != '{' || !is_digit(peek(pattern, at + 1)) { return .None }
+    let end = run_end(pattern, at + 1) { c => is_digit(c) }
+    if end > at + 2 && pattern.byte(at + 1) == '0' { return .None }
+    if peek(pattern, end) == ',' {
+        let from = end + 1
+        end = run_end(pattern, from) { c => is_digit(c) }
+        if end > from + 1 && pattern.byte(from) == '0' { return .None }
+    }
+    if peek(pattern, end) == '}' { .Some(end + 1) } else { .None }
+}
+
+/// Whether what follows `(?` is a group name or RE2's own flags, `imsU`.
+priv fn is_re2_group(pattern: str, at: u64) -> bool {
+    let b = peek(pattern, at)
+    if b == 'P' { return peek(pattern, at + 1) == '<' }
+    if b == '<' { return is_word(peek(pattern, at + 1)) }
+    let end = run_end(pattern, at) { c => c == 'i' || c == 'm' || c == 's' || c == 'U' || c == '-' }
+    peek(pattern, end) == ':' || (end > at && peek(pattern, end) == ')')
+}
+
+/// Where counting a pattern's size stops: `pkg/regex` refuses patterns this large.
+priv const MAX_PATTERN_SIZE: u64 = 100000
+
+priv struct Translated {
+    text: str
+    /// How many capturing groups there are.
+    groups: u64
+    /// Roughly how many steps the compiled pattern has, with repeats written out.
+    size: u64
+}
+
+/// What is known about an open group while translating, or about the whole pattern.
+@derive(Copy)
+priv struct Group {
+    /// The size so far, without the last thing in it.
+    size: u64
+    /// Whether case was ignored before the group.
+    fold: bool
+    /// Whether an earlier alternative can match nothing, and whether the current one can so far.
+    some_empty: bool
+    this_empty: bool
+}
+
+/// How many times a repeat such as `{2,5}` writes out what it repeats, or `.None` past RE2's limit
+/// of 1000.
+priv fn repeat_copies(operator: str) -> Option<u64> {
+    if operator.byte(0) != '{' { return .Some(1) }
+    let copies: u64 = 1
+    let i: u64 = 1
+    while i < operator.len() {
+        let end = run_end(operator, i) { c => is_digit(c) }
+        if end > i {
+            let n = std.num.parse_u64(operator[i..end]) ?? return .None
+            if n > 1000 { return .None }
+            copies = std.num.max(copies, n)
+        }
+        i = end + 1
+    }
+    .Some(copies)
+}
+
+/// The `n` of a repeat `{n}`, `{n,}` or `{n,m}`.
+priv fn min_copies(operator: str) -> u64 {
+    let end = run_end(operator, 1) { c => is_digit(c) }
+    std.num.parse_u64(operator[1..end]) ?? 0
+}
+
+/// Rewrites an RE2 pattern for `pkg/regex`, or `.None` for syntax that `pkg/regex` would read
+/// differently: `\B`, look-around, flags RE2 doesn't have and possessive repeats. Without `spans`,
+/// only whether there is a match counts: `a*?` becomes `a*`, as lazy scans are slower, and repeats of
+/// groups that can match nothing are fine.
+priv fn translate_pattern(pattern: str, spans: bool) -> Option<Translated> {
+    let groups: u64 = 0
+    // The open groups, and the last thing in the innermost one: its size, whether it is a group and
+    // whether it can match nothing.
+    let open: Vec<Group> = [Group { size: 0, fold: false, some_empty: false, this_empty: true }]
+    let last: u64 = 0
+    let is_group = false
+    let empty = true
+    // Whether case is ignored here.
+    let fold = false
+    let names_end = pattern.rfind(":]") ?? 0
+    // Where a repeat may not start, because one just ended.
+    let stacked = std.u64.MAX
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < pattern.len() {
+        let b = pattern.byte(i)
+        let next = peek(pattern, i + 1)
+        if repeat_end(pattern, i) is .Some(end) {
+            // RE2 refuses a repeat of a repeat, such as `a**`, and `a*+` is possessive in `pkg/regex`.
+            if i == stacked { return .None }
+            let copies = repeat_copies(pattern[i..end]) ?? return .None
+            last = std.num.min(last * copies + 1, MAX_PATTERN_SIZE)
+            // RE2 and `pkg/regex` disagree on where a match of `(a*|b)*` ends.
+            let unbounded = b == '*' || b == '+' || (b == '{' && pattern.byte(end - 2) == ',')
+            if spans && is_group && empty && unbounded { return .None }
+            if b == '*' || b == '?' || (b == '{' && min_copies(pattern[i..end]) == 0) { empty = true }
+            out.push_str(pattern[i..end])
+            i = end
+            if peek(pattern, end) == '?' {
+                if spans { out.push_byte('?') }
+                i += 1
+            }
+            stacked = i
+            continue
+        }
+        // Something new starts, so the last thing can't be repeated any more.
+        let top = open.len() - 1
+        open[top].size = std.num.min(open[top].size + last, MAX_PATTERN_SIZE)
+        open[top].this_empty = open[top].this_empty && empty
+        last = 1
+        is_group = false
+        empty = b == '^' || b == '$' || (b == '\\' && (next == 'b' || next == 'A' || next == 'z'))
+        match b {
+            '(' => {
+                open.push(Group { size: 2, fold, some_empty: false, this_empty: true })
+                last = 0
+                empty = true
+                if next == '?' {
+                    if !is_re2_group(pattern, i + 2) { return .None }
+                    let end: u64 = 0
+                    if peek(pattern, i + 2) == 'P' || peek(pattern, i + 2) == '<' {
+                        groups += 1
+                        end = run_end(pattern, i) { c => c != '>' } + 1
+                        if end > pattern.len() { return .None }
+                    } else {
+                        let (on, colon) = read_flags(pattern, i + 2, fold)
+                        fold = on
+                        end = colon
+                        // Without a colon the flags hold for the rest of the enclosing group.
+                        if pattern.byte(colon) == ')' { open[open.len() - 1].fold = on } else { end += 1 }
+                    }
+                    out.push_str(pattern[i..end])
+                    i = end
+                    continue
+                }
+                groups += 1
+            }
+            ')' => {
+                // One without an opening is an error for `pkg/regex` to find.
+                if open.len() > 1 {
+                    let group = open[open.len() - 1]
+                    open.truncate(open.len() - 1)
+                    last = group.size
+                    fold = group.fold
+                    is_group = true
+                    empty = group.some_empty || group.this_empty
+                }
+            }
+            '|' => {
+                open[top].some_empty = open[top].some_empty || open[top].this_empty
+                open[top].this_empty = true
+                empty = true
+            }
+            '[' => {
+                i = translate_class(mut out, pattern, i + 1, fold, names_end)?
+                continue
+            }
+            // Not a repeat, so a plain brace.
+            '{' | '}' => out.push_byte('\\')
+            '\\' => {
+                // RE2 has no escape for characters past ASCII.
+                if next >= 0x80 { return .None }
+                i += 2
+                // Up to three octal digits name a character. One alone does too if it is a zero.
+                if next >= '0' && next <= '7' && (next == '0' || (peek(pattern, i) >= '0' && peek(pattern, i) <= '7')) {
+                    let code = (next - '0').to_u64()
+                    for _ in 0..2u64 {
+                        let digit = peek(pattern, i)
+                        if digit < '0' || digit > '7' { break }
+                        code = code * 8 + (digit - '0').to_u64()
+                        i += 1
+                    }
+                    let digits = "0123456789abcdef"
+                    out.push_str("\\x{")
+                    for shift in [8u64, 4, 0] { out.push_byte(digits.byte((code >> shift) & 15)) }
+                    out.push_str("}")
+                    continue
+                }
+                match next {
+                    'B' => return .None
+                    'b' => out.push_str(r"(?-u:\b)")
+                    'd' | 'D' | 'w' | 'W' | 's' | 'S' => {
+                        // The members are already folded.
+                        out.push_str("(?-i:[")
+                        push_class(mut out, perl_name(next), next < 'a', fold)?
+                        out.push_str("])")
+                    }
+                    _ => {
+                        out.push_byte(b)
+                        if i <= pattern.len() { out.push_byte(next) }
+                        if (next == 'p' || next == 'P' || next == 'x') && peek(pattern, i) == '{' {
+                            // The braces of \p{Greek} and \x{10ffff} belong to the escape.
+                            let end = run_end(pattern, i) { c => c != '}' }
+                            if end == pattern.len() { return .None }
+                            out.push_str(pattern[i..end + 1])
+                            i = end + 1
+                        }
+                    }
+                }
+                continue
+            }
+            _ => ()
+        }
+        // A whole character, so that a repeat after it isn't taken to be about its last byte.
+        let end = i + std.text.scalar_len(b)
+        out.push_str(pattern[i..end])
+        i = end
+    }
+    let size = 2 + last
+    for group in open { size += group.size }
+    match try out.to_str() { .Ok(s) => .Some(Translated { text: s.clone(), groups, size }), .Err(_) => .None }
+}
+
+/// The `regex` library: `regex.extract`, `regex.extractAll` and `regex.replace`.
+priv fn regex_call(f: LibraryFn, args: [Value], mut left: u64) -> Value fails { Fault } {
+    let what = library_name(f)
+    let wanted: u64 = if f is .RegexReplace { 3 } else { 2 }
+    if args.len() != wanted && !(f is .RegexReplace && args.len() == 4) { fail no_overload(what, args) }
+    let .String(s) = args[0] else { fail no_overload(what, args) }
+    let .String(pattern) = args[1] else { fail no_overload(what, args) }
+    let limit = read_count(args, 3) ?? fail no_overload(what, args)
+    let search = start_search(s, pattern, mut left)?
+    if f is .RegexReplace {
+        let .String(replacement) = args[2] else { fail no_overload(what, args) }
+        let out = ""
+        let copied: u64 = 0
+        while limit > 0 && next_match(mut search, s, mut left)? is .Some(found) {
+            let .Some(whole) = found.get(0) else { break }
+            out.push(s[copied..whole.lo])
+            push_replacement(mut out, replacement, search.groups, found, s, mut left)?
+            copied = whole.hi
+            limit -= 1
+        }
+        out.push(s[copied..s.len()])
+        return .String(out)
+    }
+    if search.groups > 1 {
+        fail Fault { kind: .InvalidArgument, detail: "$what: the pattern has more than one capturing group" }
+    }
+    let out: Vec<Value> = []
+    while next_match(mut search, s, mut left)? is .Some(found) {
+        // A group that matched nothing counts as no match.
+        let text = match found.get(search.groups) { .Some(at) => s[at.lo..at.hi], .None => "" }
+        let kept = search.groups == 0 || text.len() > 0
+        if f is .RegexExtract { return if kept { some_value(.String(text.clone())) } else { no_value() } }
+        if kept {
+            spend(mut left, 1 + text_cost(text.len()))?
+            out.push(.String(text.clone()))
+        }
+    }
+    if f is .RegexExtract { no_value() } else { .List(move out) }
+}
+
+/// A walk over the matches of a pattern from left to right.
+priv struct Search {
+    engine: regex.Pike
+    work: regex.PikeWork
+    groups: u64
+    size: u64
+    /// Where to look next. Past the end once done.
+    from: u64
+    /// Where the last match ended.
+    ended: Option<u64>
+}
+
+priv fn start_search(s: str, pattern: str, mut left: u64) -> Search fails { Fault } {
+    let translated = translate_pattern(pattern, true) ?? fail bad_pattern()
+    spend(mut left, pattern_cost(pattern) + translated.size + text_cost(s.len()))?
+    let engine = regex.pike_unicode(translated.text) ?? fail bad_pattern()
+    let work = engine.work()
+    Search { engine, work, groups: translated.groups, size: translated.size, from: 0, ended: .None }
+}
+
+/// The next match, following Go: an empty match right after the previous one doesn't count.
+priv fn next_match(mut search: Search, s: str, mut left: u64) -> Option<regex.Captures> fails { Fault } {
+    while search.from <= s.len() {
+        // A search may read to the end of the text whatever it finds, with every step of the
+        // pattern alive at every byte.
+        spend(mut left, 1 + (s.len() - search.from) * search.size / SEARCH_UNIT)?
+        let found = regex.captures_bytes(search.engine, mut search.work, std.bytes.of_str(s), search.from) ?? break
+        let .Some(whole) = found.get(0) else { break }
+        let counts = true
+        if whole.hi == search.from {
+            // Empty and at the start of the search.
+            if search.ended is .Some(end) && end == whole.lo { counts = false }
+            search.from += if whole.hi < s.len() { std.text.scalar_len(s.byte(whole.hi)) } else { 1 }
+        } else {
+            search.from = whole.hi
+        }
+        search.ended = .Some(whole.hi)
+        if counts { return .Some(found) }
+    }
+    search.from = s.len() + 1
+    .None
+}
+
+/// How many pattern steps times bytes one unit of cost pays for.
+priv const SEARCH_UNIT: u64 = 32
+
+/// Appends `replacement` with `\1` to `\9` as the groups of `found`, `\0` as all of it and `\\` as
+/// a backslash.
+priv fn push_replacement(mut out: str, replacement: str, groups: u64, found: regex.Captures, s: str, mut left: u64) -> () fails { Fault } {
+    spend(mut left, 1 + text_cost(replacement.len()))?
+    let from: u64 = 0
+    let i: u64 = 0
+    while i < replacement.len() {
+        if replacement.byte(i) != '\\' {
+            i += 1
+            continue
+        }
+        out.push(replacement[from..i])
+        let next = peek(replacement, i + 1)
+        if next == '\\' {
+            out.push("\\")
+        } else if is_digit(next) && (next - '0').to_u64() <= groups {
+            if found.get((next - '0').to_u64()) is .Some(at) {
+                spend(mut left, 1 + text_cost(at.hi - at.lo))?
+                out.push(s[at.lo..at.hi])
+            }
+        } else {
+            fail Fault { kind: .InvalidArgument, detail: "regex.replace: the replacement has a bad escape" }
+        }
+        i += 2
+        from = i
+    }
+    out.push(replacement[from..replacement.len()])
+}

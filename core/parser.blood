@@ -1,0 +1,732 @@
+/// The syntax tree and the recursive-descent parser that builds it.
+namespace cel
+
+/// Built-in functions and operators, resolved from their names while parsing.
+@derive(Copy, Eq, Show)
+priv enum Builtin {
+    Add, Subtract, Multiply, Divide, Remainder
+    Equal, NotEqual, Less, LessEqual, Greater, GreaterEqual
+    Size
+    Contains, StartsWith, EndsWith, Matches
+    ToBool, ToBytes, ToDouble, ToDuration, ToDyn, ToInt, ToString, ToTimestamp, ToType, ToUint
+    Time(TimeField)
+    Library(LibraryFn)
+    /// A function of the caller's, by its index in `Program.functions`.
+    Custom(u64)
+    /// `reverse`, for the types whose library is on.
+    Reverse { strings: bool, lists: bool }
+}
+
+@derive(Copy, Eq, Show)
+priv enum Macro {
+    All, Exists, ExistsOne, Map, Filter
+    /// These two only exist with two variables.
+    TransformMap, TransformMapEntry
+    SortBy
+}
+
+/// A node of the tree. Children are indexes into `Program.nodes`, always lower than the parent's,
+/// so the tree is one flat buffer.
+priv enum NodeKind {
+    Literal(Value)
+    /// A free name; `absolute` when written with a leading dot.
+    Name { name: str, absolute: bool }
+    /// A name that the checker has settled: the full name of a bound variable.
+    Variable(str)
+    /// A macro variable, by its position among the enclosing ones, outermost first.
+    Local(u64)
+    /// `optional` when written `a.?b`.
+    Select { operand: u64, field: str, optional: bool }
+    Has { operand: u64, field: str }
+    /// `optional` when written `a[?b]`.
+    Index { operand: u64, index: u64, optional: bool }
+    /// `-` written `count` times.
+    Negate { operand: u64, count: u64 }
+    /// `!` written `count` times.
+    Not { operand: u64, count: u64 }
+    And(Vec<u64>)
+    Or(Vec<u64>)
+    Conditional { condition: u64, yes: u64, no: u64 }
+    In { needle: u64, haystack: u64 }
+    Call { function: Builtin, args: Vec<u64> }
+    /// Fails when evaluated, as the spec asks, so `true || f()` is still true.
+    UnknownCall(str)
+    /// `optional` has the positions of the items written `?x`, in order.
+    List { items: Vec<u64>, optional: Vec<u64> }
+    Map { entries: Vec<(u64, u64)>, optional: Vec<u64> }
+    /// `optMap` and, when `flat`, `optFlatMap`.
+    MapOptional { operand: u64, body: u64, flat: bool }
+    /// `cel.bind`: `body` with `value` as a variable.
+    Bind { value: u64, body: u64 }
+    /// A macro over a range. `filter` is the condition of the three-argument `map`. With `pairs`
+    /// there are two variables: the index or key, then the value.
+    Fold { kind: Macro, pairs: bool, range: u64, filter: Option<u64>, body: u64 }
+}
+
+priv struct Node {
+    kind: NodeKind
+    at: Position
+    /// 1 for a leaf, else one more than the deepest child.
+    depth: u64
+}
+
+/// A parsed expression, ready to evaluate any number of times.
+pub struct Program {
+    priv nodes: Vec<Node>
+    priv root: u64
+    priv libraries: Vec<Library>
+    priv functions: Vec<Function>
+    priv limits: Limits
+    /// What the checker found, if it ran.
+    priv result: Option<Type>
+}
+
+/// Parses `source` with the default `Limits`.
+pub fn compile(source: str) -> Program fails { Error } { compile_with(source, Options {})? }
+
+/// Parses `source` with the libraries of `options`, refusing text that goes over its limits. With
+/// `options.declarations` it also refuses names that aren't declared, functions that don't exist and
+/// arguments that don't fit, wherever in the expression they are.
+pub fn compile_with(source: str, options: Options) -> Program fails { Error } {
+    let limits = options.limits
+    if source.len() > limits.max_source_bytes {
+        fail Error { kind: .SourceTooLong, at: .None, detail: "source is longer than ${limits.max_source_bytes} bytes" }
+    }
+    let libraries = options.libraries.clone()
+    if is_on(libraries, .Regex) { libraries.push(.Optionals) }
+    check_functions(options.functions, libraries)?
+    let parser = Parser {
+        tokens: tokenize(source)?,
+        next: 0,
+        nodes: [],
+        scopes: [],
+        nesting: 0,
+        max_depth: std.num.min(limits.max_depth, DEPTH_CEILING),
+        libraries,
+        functions: options.functions.clone(),
+        prefixes: if options.declarations is .Some(d) { d.prefixes.clone() } else { [] },
+    }
+    let root = parse_expr(mut parser)?
+    if !(token_kind(parser) is .End) { fail unexpected(parser) }
+    let program = Program {
+        nodes: parser.nodes, root, libraries: parser.libraries, functions: parser.functions, limits, result: .None,
+    }
+    if options.declarations is .Some(d) { program.result = .Some(check_program(mut program, d)?) }
+    program
+}
+
+/// The type of the result, or `.None` when the program was compiled without declarations. A rule engine
+/// can insist on `.Bool` here; `.Dyn` means that only evaluating will tell.
+pub fn Program.result_type(program: Program) -> Option<view Type> {
+    match program.result { .Some(t) => .Some(t), .None => .None }
+}
+
+priv struct Parser {
+    tokens: Vec<Token>
+    next: u64
+    nodes: Vec<Node>
+    /// The macro variables in scope.
+    scopes: Vec<str>
+    /// How many `parse_expr` calls are active.
+    nesting: u64
+    max_depth: u64
+    libraries: Vec<Library>
+    functions: Vec<Function>
+    /// The declared container's scopes, for the names of functions.
+    prefixes: Vec<str>
+}
+
+priv fn token_kind(p: Parser) -> view Lexeme { p.tokens[p.next].kind }
+
+priv fn here(p: Parser) -> Position { p.tokens[p.next].at }
+
+/// Moves past the current token. `End` is last and never skipped.
+priv fn skip(mut p: Parser) { if p.next + 1 < p.tokens.len() { p.next += 1 } }
+
+priv fn at_symbol(p: Parser, s: Symbol) -> bool { token_kind(p) is .Symbol(x) && x == s }
+
+priv fn eat(mut p: Parser, s: Symbol) -> bool {
+    let found = at_symbol(p, s)
+    if found { skip(mut p) }
+    found
+}
+
+priv fn expect(mut p: Parser, s: Symbol, text: str) -> () fails { Error } {
+    if !eat(mut p, s) { fail syntax_error(here(p), "expected '$text' but found ${describe(token_kind(p))}") }
+}
+
+priv fn unexpected(p: Parser) -> Error { syntax_error(here(p), "unexpected ${describe(token_kind(p))}") }
+
+priv fn describe(k: Lexeme) -> str {
+    match k {
+        .End => "end of input"
+        .Word(w) => "'$w'"
+        .Quoted(_) => "a name in backticks"
+        .Int(_) | .Uint(_) | .Double(_) => "a number"
+        .String(_) => "a string"
+        .Bytes(_) => "bytes"
+        .True => "'true'"
+        .False => "'false'"
+        .Null => "'null'"
+        .In => "'in'"
+        .Symbol(s) => "'${symbol_text(s)}'"
+    }
+}
+
+priv fn symbol_text(s: Symbol) -> str {
+    match s {
+        .LeftParen => "("
+        .RightParen => ")"
+        .LeftBracket => "["
+        .RightBracket => "]"
+        .LeftBrace => "{"
+        .RightBrace => "}"
+        .Dot => "."
+        .Comma => ","
+        .Colon => ":"
+        .Question => "?"
+        .Plus => "+"
+        .Minus => "-"
+        .Star => "*"
+        .Slash => "/"
+        .Percent => "%"
+        .Not => "!"
+        .AndAnd => "&&"
+        .OrOr => "||"
+        .Equal => "=="
+        .NotEqual => "!="
+        .Less => "<"
+        .LessEqual => "<="
+        .Greater => ">"
+        .GreaterEqual => ">="
+    }
+}
+
+priv fn too_deep(at: Position) -> Error {
+    Error { kind: .NestingTooDeep, at: .Some(at), detail: "expression nests too deeply" }
+}
+
+/// Adds a node whose deepest child has depth `below`.
+priv fn add(mut p: Parser, move kind: NodeKind, at: Position, below: u64) -> u64 fails { Error } {
+    if below >= p.max_depth { fail too_deep(at) }
+    p.nodes.push(Node { kind: move kind, at, depth: below + 1 })
+    p.nodes.len() - 1
+}
+
+priv fn depth_of(p: Parser, id: u64) -> u64 { p.nodes[id].depth }
+
+priv fn deepest(p: Parser, ids: [u64]) -> u64 {
+    let out: u64 = 0
+    for id in ids { out = std.num.max(out, depth_of(p, id)) }
+    out
+}
+
+/// Every bracket, argument list and `?:` branch comes back through here, so counting these calls
+/// bounds the parser's own recursion.
+priv fn parse_expr(mut p: Parser) -> u64 fails { Error } {
+    if p.nesting >= p.max_depth { fail too_deep(here(p)) }
+    p.nesting += 1
+    let condition = parse_or(mut p)?
+    let at = here(p)
+    let out = condition
+    if eat(mut p, .Question) {
+        let yes = parse_or(mut p)?
+        expect(mut p, .Colon, ":")?
+        let no = parse_expr(mut p)?
+        let below = deepest(p, [condition, yes, no])
+        out = add(mut p, .Conditional { condition, yes, no }, at, below)?
+    }
+    p.nesting -= 1
+    out
+}
+
+priv fn parse_or(mut p: Parser) -> u64 fails { Error } {
+    let first = parse_and(mut p)?
+    let at = here(p)
+    if !at_symbol(p, .OrOr) { return first }
+    let terms: Vec<u64> = [first]
+    while eat(mut p, .OrOr) { terms.push(parse_and(mut p)?) }
+    let below = deepest(p, terms)
+    add(mut p, .Or(move terms), at, below)?
+}
+
+priv fn parse_and(mut p: Parser) -> u64 fails { Error } {
+    let first = parse_binary(mut p, 0)?
+    let at = here(p)
+    if !at_symbol(p, .AndAnd) { return first }
+    let terms: Vec<u64> = [first]
+    while eat(mut p, .AndAnd) { terms.push(parse_binary(mut p, 0)?) }
+    let below = deepest(p, terms)
+    add(mut p, .And(move terms), at, below)?
+}
+
+@derive(Copy)
+priv enum Operator { In, Call(Builtin) }
+
+/// The operator at the current token and its precedence: 0 for relations, 1 for sums, 2 for
+/// products.
+priv fn operator_here(p: Parser) -> Option<(Operator, u64)> {
+    match token_kind(p) {
+        .In => .Some((.In, 0))
+        .Symbol(s) => match s {
+            .Equal => .Some((.Call(.Equal), 0))
+            .NotEqual => .Some((.Call(.NotEqual), 0))
+            .Less => .Some((.Call(.Less), 0))
+            .LessEqual => .Some((.Call(.LessEqual), 0))
+            .Greater => .Some((.Call(.Greater), 0))
+            .GreaterEqual => .Some((.Call(.GreaterEqual), 0))
+            .Plus => .Some((.Call(.Add), 1))
+            .Minus => .Some((.Call(.Subtract), 1))
+            .Star => .Some((.Call(.Multiply), 2))
+            .Slash => .Some((.Call(.Divide), 2))
+            .Percent => .Some((.Call(.Remainder), 2))
+            _ => .None
+        }
+        _ => .None
+    }
+}
+
+/// Precedence climbing over the left-associative operators at `min` and above.
+priv fn parse_binary(mut p: Parser, min: u64) -> u64 fails { Error } {
+    let left = parse_unary(mut p)?
+    while operator_here(p) is .Some(found) {
+        let (operator, precedence) = found
+        if precedence < min { break }
+        let at = here(p)
+        skip(mut p)
+        let right = parse_binary(mut p, precedence + 1)?
+        let below = deepest(p, [left, right])
+        let kind: NodeKind = match operator {
+            .In => .In { needle: left, haystack: right }
+            .Call(function) => .Call { function, args: [left, right] }
+        }
+        left = add(mut p, move kind, at, below)?
+    }
+    left
+}
+
+priv fn parse_unary(mut p: Parser) -> u64 fails { Error } {
+    let at = here(p)
+    let count: u64 = 0
+    if at_symbol(p, .Not) {
+        while eat(mut p, .Not) { count += 1 }
+        let operand = parse_member(mut p)?
+        let below = depth_of(p, operand)
+        return add(mut p, .Not { operand, count }, at, below)?
+    }
+    // A '-' right before a number belongs to the literal, or -9223372036854775808 couldn't be
+    // written.
+    while at_symbol(p, .Minus) && !number_follows(p) {
+        skip(mut p)
+        count += 1
+    }
+    let operand = parse_member(mut p)?
+    if count == 0 { return operand }
+    let below = depth_of(p, operand)
+    add(mut p, .Negate { operand, count }, at, below)?
+}
+
+priv fn number_follows(p: Parser) -> bool { p.tokens[p.next + 1].kind is .Int(_) | .Double(_) }
+
+priv fn parse_member(mut p: Parser) -> u64 fails { Error } {
+    let out = parse_primary(mut p)?
+    while true {
+        let at = here(p)
+        if eat(mut p, .LeftBracket) {
+            let optional = eat_optional(mut p)
+            let index = parse_expr(mut p)?
+            expect(mut p, .RightBracket, "]")?
+            let below = deepest(p, [out, index])
+            out = add(mut p, .Index { operand: out, index, optional }, at, below)?
+        } else if eat(mut p, .Dot) {
+            out = parse_selector(mut p, out)?
+        } else if at_symbol(p, .LeftBrace) && is_name_path(p, out) {
+            fail Error { kind: .Unsupported, at: .Some(at), detail: "message construction is not supported" }
+        } else {
+            break
+        }
+    }
+    out
+}
+
+priv fn is_name_path(p: Parser, id: u64) -> bool {
+    match p.nodes[id].kind {
+        .Name { .. } | .Local(_) => true
+        .Select { operand, optional: false, .. } => is_name_path(p, operand)
+        _ => false
+    }
+}
+
+/// Takes the `?` that makes a selection, an index or an entry optional.
+priv fn eat_optional(mut p: Parser) -> bool { is_on(p.libraries, .Optionals) && eat(mut p, .Question) }
+
+/// What follows a dot: a field, or a method call on `operand`.
+priv fn parse_selector(mut p: Parser, operand: u64) -> u64 fails { Error } {
+    let at = here(p)
+    let optional = eat_optional(mut p)
+    let (name, quoted) = match token_kind(p) {
+        .Word(w) => (w.clone(), false)
+        .Quoted(q) => (q.clone(), true)
+        _ => fail syntax_error(at, "expected a field name but found ${describe(token_kind(p))}")
+    }
+    skip(mut p)
+    if quoted || optional || !at_symbol(p, .LeftParen) {
+        let below = depth_of(p, operand)
+        return add(mut p, .Select { operand, field: move name, optional }, at, below)?
+    }
+    skip(mut p)
+    if macro_here(p, name) is .Some(found) { return parse_macro(mut p, operand, found, name, at)? }
+    if (p.libraries.len() > 0 || p.functions.len() > 0) && path_of(p, operand) is .Some(found) {
+        let (prefix, absolute) = move found
+        if prefix == "cel" && name == "bind" && is_on(p.libraries, .Bindings) { return parse_bind(mut p, at)? }
+        if find_global(p, "$prefix.$name", absolute) is .Some(function) {
+            let args: Vec<u64> = []
+            parse_args(mut p, mut args)?
+            let below = deepest(p, args)
+            return add(mut p, .Call { function, args: move args }, at, below)?
+        }
+    }
+    if (name == "optMap" || name == "optFlatMap") && is_on(p.libraries, .Optionals) {
+        let flat = name == "optFlatMap"
+        p.scopes.push(parse_variable(mut p, name)?)
+        let body = parse_expr(mut p)?
+        p.scopes.truncate(p.scopes.len() - 1)
+        expect(mut p, .RightParen, ")")?
+        let below = deepest(p, [operand, body])
+        return add(mut p, .MapOptional { operand, body, flat }, at, below)?
+    }
+    let args: Vec<u64> = [operand]
+    parse_args(mut p, mut args)?
+    let below = deepest(p, args)
+    let kind: NodeKind = match resolve_method(p, name) {
+        .Some(function) => .Call { function, args: move args }
+        .None => .UnknownCall(move name)
+    }
+    add(mut p, move kind, at, below)?
+}
+
+/// `find_added` for a global function, looking in the declared container first.
+priv fn find_global(p: Parser, name: str, absolute: bool) -> Option<Builtin> {
+    if !absolute {
+        for prefix in p.prefixes {
+            if find_added(p, "$prefix$name", .Global) is .Some(function) { return .Some(function) }
+        }
+    }
+    find_added(p, name, .Global)
+}
+
+/// A function from a library that is on or from the caller.
+priv fn find_added(p: Parser, name: str, style: Style) -> Option<Builtin> {
+    match find_library_function(p.libraries, name, style) {
+        .Some(function) => .Some(function)
+        .None => find_custom(p.functions, name, style)
+    }
+}
+
+/// Whether a method of this name is a macro with these libraries, for some arguments.
+priv fn is_macro_name(name: str, libraries: [Library]) -> bool {
+    match name {
+        "all" | "exists" | "exists_one" | "map" | "filter" => true
+        "existsOne" | "transformList" | "transformMap" | "transformMapEntry" => is_on(libraries, .TwoVariableMacros)
+        "sortBy" => is_on(libraries, .Lists)
+        "optMap" | "optFlatMap" => is_on(libraries, .Optionals)
+        _ => false
+    }
+}
+
+priv fn resolve_function(p: Parser, name: str, absolute: bool) -> Option<Builtin> {
+    // One in the container hides a standard function, which is always in the root.
+    match find_global(p, name, absolute) {
+        .Some(function) => .Some(function)
+        .None => function_named(name)
+    }
+}
+
+priv fn resolve_method(p: Parser, name: str) -> Option<Builtin> {
+    match method_named(name) {
+        .Some(function) => .Some(function)
+        .None => find_added(p, name, .Method)
+    }
+}
+
+/// The dotted name before the last dot in `math.abs()` or `a.b.f()`, unless it starts with a macro
+/// variable, and whether it was written with a dot in front. Longer paths than any function has are
+/// not worth following.
+priv fn path_of(p: Parser, id: u64) -> Option<(str, bool)> {
+    let words: Vec<str> = []
+    let from_root = false
+    let node = id
+    while true {
+        match p.nodes[node].kind {
+            .Name { name, absolute } => {
+                words.push(name.clone())
+                from_root = absolute
+                break
+            }
+            .Select { operand, field, optional: false } if words.len() < MAX_FUNCTION_PATH => {
+                words.push(field.clone())
+                node = operand
+            }
+            _ => return .None
+        }
+    }
+    words.reverse()
+    .Some((std.text.join(words, "."), from_root))
+}
+
+/// How many words may stand before the last dot of a function's name.
+priv const MAX_FUNCTION_PATH: u64 = 8
+
+/// Parses the rest of `cel.bind(name, value, body)`.
+priv fn parse_bind(mut p: Parser, at: Position) -> u64 fails { Error } {
+    let variable = parse_variable(mut p, "cel.bind")?
+    let value = parse_expr(mut p)?
+    expect(mut p, .Comma, ",")?
+    p.scopes.push(move variable)
+    let body = parse_expr(mut p)?
+    p.scopes.truncate(p.scopes.len() - 1)
+    expect(mut p, .RightParen, ")")?
+    let below = deepest(p, [value, body])
+    add(mut p, .Bind { value, body }, at, below)?
+}
+
+/// Parses arguments up to and including the closing parenthesis.
+priv fn parse_args(mut p: Parser, mut args: Vec<u64>) -> () fails { Error } {
+    if eat(mut p, .RightParen) { return }
+    args.push(parse_expr(mut p)?)
+    while eat(mut p, .Comma) { args.push(parse_expr(mut p)?) }
+    expect(mut p, .RightParen, ")")?
+}
+
+/// The macro a method call names, and whether it takes two variables.
+priv fn macro_here(p: Parser, name: str) -> Option<(Macro, bool)> {
+    let one: Option<Macro> = match name {
+        "all" => .Some(.All)
+        "exists" => .Some(.Exists)
+        "exists_one" => .Some(.ExistsOne)
+        "map" => .Some(.Map)
+        "filter" => .Some(.Filter)
+        _ => .None
+    }
+    if name == "sortBy" && is_on(p.libraries, .Lists) { return .Some((.SortBy, false)) }
+    if is_on(p.libraries, .TwoVariableMacros) {
+        let pair = two_words_follow(p)
+        let two: Option<(Macro, bool)> = match name {
+            "transformList" => .Some((.Map, true))
+            "transformMap" => .Some((.TransformMap, true))
+            "transformMapEntry" => .Some((.TransformMapEntry, true))
+            // With one variable these take one argument after it.
+            "all" if pair => .Some((.All, true))
+            "exists" if pair => .Some((.Exists, true))
+            "existsOne" | "exists_one" if pair => .Some((.ExistsOne, true))
+            _ => .None
+        }
+        if two is .Some(_) { return two }
+    }
+    match one { .Some(kind) => .Some((kind, false)), .None => .None }
+}
+
+/// Whether the tokens here are `name, name,`.
+priv fn two_words_follow(p: Parser) -> bool {
+    p.next + 3 < p.tokens.len()
+        && p.tokens[p.next].kind is .Word(_) && p.tokens[p.next + 1].kind is .Symbol(.Comma)
+        && p.tokens[p.next + 2].kind is .Word(_) && p.tokens[p.next + 3].kind is .Symbol(.Comma)
+}
+
+/// Parses the name of a macro variable and the comma after it.
+priv fn parse_variable(mut p: Parser, name: str) -> str fails { Error } {
+    let variable = match token_kind(p) {
+        .Word(w) if !is_reserved(w) => w.clone()
+        _ => fail syntax_error(here(p), "$name() needs a variable name first")
+    }
+    skip(mut p)
+    expect(mut p, .Comma, ",")?
+    variable
+}
+
+/// Parses `x, p)` or, for `map`, also `x, p, t)`, with `x` in scope after the comma. With `pairs`
+/// there are two variables.
+priv fn parse_macro(mut p: Parser, range: u64, found: (Macro, bool), name: str, at: Position) -> u64 fails { Error } {
+    let (kind, pairs) = found
+    let outer = p.scopes.len()
+    let first = parse_variable(mut p, name)?
+    if pairs {
+        let second_at = here(p)
+        let second = parse_variable(mut p, name)?
+        if second == first { fail syntax_error(second_at, "$name() needs two different variable names") }
+        p.scopes.push(move first)
+        p.scopes.push(move second)
+    } else {
+        p.scopes.push(move first)
+    }
+    let body = parse_expr(mut p)?
+    let filter: Option<u64> = .None
+    if (kind is .Map | .TransformMap | .TransformMapEntry) && eat(mut p, .Comma) {
+        filter = .Some(body)
+        body = parse_expr(mut p)?
+    }
+    p.scopes.truncate(outer)
+    expect(mut p, .RightParen, ")")?
+    let below = deepest(p, [range, body, filter ?? body])
+    add(mut p, .Fold { kind, pairs, range, filter, body }, at, below)?
+}
+
+priv fn method_named(name: str) -> Option<Builtin> {
+    let out: Builtin = match name {
+        "size" => .Size
+        "contains" => .Contains
+        "startsWith" => .StartsWith
+        "endsWith" => .EndsWith
+        "matches" => .Matches
+        "getFullYear" => .Time(.FullYear)
+        "getMonth" => .Time(.Month)
+        "getDayOfYear" => .Time(.DayOfYear)
+        "getDayOfMonth" => .Time(.DayOfMonth)
+        "getDate" => .Time(.Date)
+        "getDayOfWeek" => .Time(.DayOfWeek)
+        "getHours" => .Time(.Hours)
+        "getMinutes" => .Time(.Minutes)
+        "getSeconds" => .Time(.Seconds)
+        "getMilliseconds" => .Time(.Milliseconds)
+        _ => return .None
+    }
+    .Some(out)
+}
+
+priv fn function_named(name: str) -> Option<Builtin> {
+    let out: Builtin = match name {
+        "size" => .Size
+        "bool" => .ToBool
+        "bytes" => .ToBytes
+        "double" => .ToDouble
+        "duration" => .ToDuration
+        "dyn" => .ToDyn
+        "int" => .ToInt
+        "matches" => .Matches
+        "string" => .ToString
+        "timestamp" => .ToTimestamp
+        "type" => .ToType
+        "uint" => .ToUint
+        _ => return .None
+    }
+    .Some(out)
+}
+
+/// Words kept for host languages: fine as field and method names, not as names on their own.
+priv fn is_reserved(name: str) -> bool {
+    match name {
+        "as" | "break" | "const" | "continue" | "else" | "for" | "function" | "if" | "import" | "let"
+            | "loop" | "package" | "namespace" | "return" | "var" | "void" | "while" => true
+        _ => false
+    }
+}
+
+priv fn parse_primary(mut p: Parser) -> u64 fails { Error } {
+    let at = here(p)
+    let negative = at_symbol(p, .Minus) && number_follows(p)
+    if negative { skip(mut p) }
+    let literal: Option<Value> = match token_kind(p) {
+        .Int(n) => .Some(.Int(signed(n, negative) ?? fail syntax_error(at, "integer literal is out of range")))
+        .Uint(n) => .Some(.Uint(n))
+        .Double(d) => .Some(.Double(if negative { -d } else { d }))
+        .String(s) => .Some(.String(s.clone()))
+        .Bytes(b) => .Some(.Bytes(b.clone()))
+        .True => .Some(.Bool(true))
+        .False => .Some(.Bool(false))
+        .Null => .Some(.Null)
+        _ => .None
+    }
+    if move literal is .Some(value) {
+        skip(mut p)
+        return add(mut p, .Literal(move value), at, 0)?
+    }
+    if eat(mut p, .LeftParen) {
+        let inner = parse_expr(mut p)?
+        expect(mut p, .RightParen, ")")?
+        return inner
+    }
+    if eat(mut p, .LeftBracket) { return parse_list(mut p, at)? }
+    if eat(mut p, .LeftBrace) { return parse_map(mut p, at)? }
+    let absolute = eat(mut p, .Dot)
+    let name = match token_kind(p) {
+        .Word(w) => w.clone()
+        _ => fail unexpected(p)
+    }
+    if is_reserved(name) { fail syntax_error(here(p), "'$name' is a reserved word") }
+    skip(mut p)
+    if eat(mut p, .LeftParen) { return parse_call(mut p, name, absolute, at)? }
+    if !absolute {
+        for i in 0..p.scopes.len() {
+            let slot = p.scopes.len() - 1 - i
+            if p.scopes[slot] == name { return add(mut p, .Local(slot), at, 0)? }
+        }
+    }
+    add(mut p, .Name { name: move name, absolute }, at, 0)?
+}
+
+priv fn signed(magnitude: u64, negative: bool) -> Option<i64> {
+    let limit = std.i64.MAX.to_u64()
+    if magnitude <= limit { return .Some(if negative { -magnitude.to_i64() } else { magnitude.to_i64() }) }
+    if negative && magnitude == limit + 1 { return .Some(std.i64.MIN) }
+    .None
+}
+
+priv fn parse_list(mut p: Parser, at: Position) -> u64 fails { Error } {
+    let items: Vec<u64> = []
+    let optional: Vec<u64> = []
+    if !at_symbol(p, .RightBracket) && !at_symbol(p, .Comma) {
+        while true {
+            if eat_optional(mut p) { optional.push(items.len()) }
+            items.push(parse_expr(mut p)?)
+            if !at_symbol(p, .Comma) || p.tokens[p.next + 1].kind is .Symbol(.RightBracket) { break }
+            skip(mut p)
+        }
+    }
+    let _ = eat(mut p, .Comma)
+    expect(mut p, .RightBracket, "]")?
+    let below = deepest(p, items)
+    add(mut p, .List { items: move items, optional: move optional }, at, below)?
+}
+
+priv fn parse_map(mut p: Parser, at: Position) -> u64 fails { Error } {
+    let entries: Vec<(u64, u64)> = []
+    let optional: Vec<u64> = []
+    let below: u64 = 0
+    if !at_symbol(p, .RightBrace) && !at_symbol(p, .Comma) {
+        while true {
+            if eat_optional(mut p) { optional.push(entries.len()) }
+            let key = parse_expr(mut p)?
+            expect(mut p, .Colon, ":")?
+            let value = parse_expr(mut p)?
+            below = std.num.max(below, deepest(p, [key, value]))
+            entries.push((key, value))
+            if !at_symbol(p, .Comma) || p.tokens[p.next + 1].kind is .Symbol(.RightBrace) { break }
+            skip(mut p)
+        }
+    }
+    let _ = eat(mut p, .Comma)
+    expect(mut p, .RightBrace, "}")?
+    add(mut p, .Map { entries: move entries, optional: move optional }, at, below)?
+}
+
+/// Parses the arguments of a call to `name` that isn't a method.
+priv fn parse_call(mut p: Parser, name: str, absolute: bool, at: Position) -> u64 fails { Error } {
+    let args: Vec<u64> = []
+    parse_args(mut p, mut args)?
+    if name == "has" && !absolute { return finish_has(mut p, args, at)? }
+    let below = deepest(p, args)
+    let kind: NodeKind = match resolve_function(p, name, absolute) {
+        .Some(function) => .Call { function, args: move args }
+        .None => .UnknownCall(name.clone())
+    }
+    add(mut p, move kind, at, below)?
+}
+
+priv fn finish_has(mut p: Parser, args: [u64], at: Position) -> u64 fails { Error } {
+    if args.len() == 1 && p.nodes[args[0]].kind is .Select { operand, field, optional: false } {
+        let (operand, field) = (operand, field.clone())
+        let below = depth_of(p, operand)
+        return add(mut p, .Has { operand, field: move field }, at, below)?
+    }
+    fail syntax_error(at, "has() needs one field selection, such as has(a.b)")
+}

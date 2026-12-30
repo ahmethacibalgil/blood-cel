@@ -1,0 +1,390 @@
+/// `google.protobuf.Timestamp` and `google.protobuf.Duration`, without a clock or a time zone
+/// database.
+namespace cel
+
+priv const NANOS: i64 = 1000000000
+priv const MIN_TIMESTAMP: i64 = -62135596800
+priv const MAX_TIMESTAMP: i64 = 253402300799
+priv const MAX_DURATION: i64 = 315576000000
+priv const DAY: i64 = 86400
+
+/// A moment between `0001-01-01T00:00:00Z` and `9999-12-31T23:59:59.999999999Z`.
+@derive(Copy, Eq, Show)
+pub struct Timestamp {
+    priv seconds: i64
+    priv nanos: i64
+}
+
+/// A signed span of at most 315,576,000,000 seconds (about 10,000 years) and 999,999,999
+/// nanoseconds.
+@derive(Copy, Eq, Show)
+pub struct Duration {
+    priv seconds: i64
+    /// Has the sign of `seconds`, or either sign when `seconds` is 0.
+    priv nanos: i64
+}
+
+priv fn overflow(what: str) -> Fault { Fault { kind: .Overflow, detail: "$what is out of range" } }
+
+priv fn malformed(what: str) -> Fault { Fault { kind: .InvalidArgument, detail: "not a valid $what" } }
+
+/// A timestamp from seconds since the Unix epoch and nanoseconds after that second.
+pub fn Timestamp.from_unix(seconds: i64, nanos: u32) -> Timestamp fails { Error } {
+    if seconds < MIN_TIMESTAMP || seconds > MAX_TIMESTAMP || nanos.to_i64() >= NANOS {
+        fail unplaced(overflow("timestamp"))
+    }
+    Timestamp { seconds, nanos: nanos.to_i64() }
+}
+
+/// Parses RFC 3339 text, such as `2023-08-26T12:39:00-07:00`.
+pub fn Timestamp.parse(text: str) -> Timestamp fails { Error } {
+    try { parse_timestamp(text)? } catch { f => fail unplaced(move f) }
+}
+
+/// Whole seconds since the Unix epoch, rounded down.
+pub fn Timestamp.unix_seconds(t: Timestamp) -> i64 { t.seconds }
+
+/// Nanoseconds after `unix_seconds`, from 0 to 999,999,999.
+pub fn Timestamp.subsec_nanos(t: Timestamp) -> u32 { t.nanos.to_u32() }
+
+/// Orders by time.
+pub fn Timestamp.cmp(a: Timestamp, b: Timestamp) -> Ordering {
+    if a.seconds != b.seconds { a.seconds.cmp(b.seconds) } else { a.nanos.cmp(b.nanos) }
+}
+
+/// Seconds and nanoseconds, which must not have opposite signs.
+pub fn Duration.from_parts(seconds: i64, nanos: i32) -> Duration fails { Error } {
+    let n = nanos.to_i64()
+    if n <= -NANOS || n >= NANOS || (seconds > 0 && n < 0) || (seconds < 0 && n > 0)
+        || seconds > MAX_DURATION || seconds < -MAX_DURATION {
+        fail unplaced(overflow("duration"))
+    }
+    Duration { seconds, nanos: n }
+}
+
+/// Parses text such as `1h30m`, `-1.5h` or `0`, with the units `h m s ms us ns`.
+pub fn Duration.parse(text: str) -> Duration fails { Error } {
+    try { parse_duration(text)? } catch { f => fail unplaced(move f) }
+}
+
+/// Whole seconds, rounded toward zero.
+pub fn Duration.whole_seconds(d: Duration) -> i64 { d.seconds }
+
+/// The nanoseconds beyond `whole_seconds`, with the same sign.
+pub fn Duration.subsec_nanos(d: Duration) -> i32 { d.nanos.to_i32() }
+
+/// Orders by length, negative durations first.
+pub fn Duration.cmp(a: Duration, b: Duration) -> Ordering {
+    if a.seconds != b.seconds { a.seconds.cmp(b.seconds) } else { a.nanos.cmp(b.nanos) }
+}
+
+priv fn floor_div(a: i64, b: i64) -> i64 { if a % b < 0 { a / b - 1 } else { a / b } }
+
+priv fn floor_mod(a: i64, b: i64) -> i64 { if a % b < 0 { a % b + b } else { a % b } }
+
+/// Both arguments come from values already in range, so the sums can't overflow.
+priv fn new_timestamp(seconds: i64, nanos: i64) -> Timestamp fails { Fault } {
+    let s = seconds + floor_div(nanos, NANOS)
+    if s < MIN_TIMESTAMP || s > MAX_TIMESTAMP { fail overflow("timestamp") }
+    Timestamp { seconds: s, nanos: floor_mod(nanos, NANOS) }
+}
+
+priv fn new_duration(seconds: i64, nanos: i64) -> Duration fails { Fault } {
+    let s = seconds + nanos / NANOS
+    let n = nanos % NANOS
+    if s > 0 && n < 0 { s -= 1; n += NANOS } else if s < 0 && n > 0 { s += 1; n -= NANOS }
+    if s > MAX_DURATION || s < -MAX_DURATION { fail overflow("duration") }
+    Duration { seconds: s, nanos: n }
+}
+
+priv fn add_durations(a: Duration, b: Duration) -> Duration fails { Fault } {
+    new_duration(a.seconds + b.seconds, a.nanos + b.nanos)?
+}
+
+priv fn subtract_durations(a: Duration, b: Duration) -> Duration fails { Fault } {
+    new_duration(a.seconds - b.seconds, a.nanos - b.nanos)?
+}
+
+priv fn shift_timestamp(t: Timestamp, d: Duration) -> Timestamp fails { Fault } {
+    new_timestamp(t.seconds + d.seconds, t.nanos + d.nanos)?
+}
+
+priv fn unshift_timestamp(t: Timestamp, d: Duration) -> Timestamp fails { Fault } {
+    new_timestamp(t.seconds - d.seconds, t.nanos - d.nanos)?
+}
+
+priv fn between_timestamps(a: Timestamp, b: Timestamp) -> Duration fails { Fault } {
+    new_duration(a.seconds - b.seconds, a.nanos - b.nanos)?
+}
+
+/// Days since 1970-01-01 in the proleptic Gregorian calendar.
+priv fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year }
+    let era = floor_div(y, 400)
+    let of_era = y - era * 400
+    let shifted = if month > 2 { month - 3 } else { month + 9 }
+    let of_year = (153 * shifted + 2) / 5 + day - 1
+    era * 146097 + of_era * 365 + of_era / 4 - of_era / 100 + of_year - 719468
+}
+
+@derive(Copy, Eq, Show)
+priv struct Civil { year: i64, month: i64, day: i64 }
+
+priv fn civil_from_days(days: i64) -> Civil {
+    let z = days + 719468
+    let era = floor_div(z, 146097)
+    let of_era = z - era * 146097
+    let year_of_era = (of_era - of_era / 1460 + of_era / 36524 - of_era / 146096) / 365
+    let of_year = of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100)
+    let shifted = (5 * of_year + 2) / 153
+    let day = of_year - (153 * shifted + 2) / 5 + 1
+    let month = if shifted < 10 { shifted + 3 } else { shifted - 9 }
+    let year = year_of_era + era * 400 + (if month <= 2 { 1 } else { 0 })
+    Civil { year, month, day }
+}
+
+priv fn is_leap(year: i64) -> bool { year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) }
+
+priv fn days_in_month(year: i64, month: i64) -> i64 {
+    match month {
+        2 => if is_leap(year) { 29 } else { 28 }
+        4 | 6 | 9 | 11 => 30
+        _ => 31
+    }
+}
+
+priv fn is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+
+/// Exactly `n` digits of `s` at `at`.
+priv fn fixed_digits(s: str, at: u64, n: u64) -> i64 fails { Fault } {
+    if at + n > s.len() { fail malformed("timestamp") }
+    let out: i64 = 0
+    for i in at..at + n {
+        let b = s.byte(i)
+        if !is_digit(b) { fail malformed("timestamp") }
+        out = out * 10 + (b - '0').to_i64()
+    }
+    out
+}
+
+priv fn expect_byte(s: str, at: u64, want: u8) -> () fails { Fault } {
+    if at >= s.len() || s.byte(at) != want { fail malformed("timestamp") }
+}
+
+priv fn parse_timestamp(s: str) -> Timestamp fails { Fault } {
+    let year = fixed_digits(s, 0, 4)?
+    expect_byte(s, 4, '-')?
+    let month = fixed_digits(s, 5, 2)?
+    expect_byte(s, 7, '-')?
+    let day = fixed_digits(s, 8, 2)?
+    expect_byte(s, 10, 'T')?
+    let hour = fixed_digits(s, 11, 2)?
+    expect_byte(s, 13, ':')?
+    let minute = fixed_digits(s, 14, 2)?
+    expect_byte(s, 16, ':')?
+    let second = fixed_digits(s, 17, 2)?
+    if month < 1 || month > 12 || day < 1 || day > days_in_month(year, month)
+        || hour > 23 || minute > 59 || second > 59 {
+        fail malformed("timestamp")
+    }
+    let at: u64 = 19
+    let nanos: i64 = 0
+    if at < s.len() && s.byte(at) == '.' {
+        at += 1
+        let from = at
+        let scale: i64 = NANOS / 10
+        while at < s.len() && is_digit(s.byte(at)) {
+            nanos += (s.byte(at) - '0').to_i64() * scale
+            scale /= 10
+            at += 1
+        }
+        if at == from { fail malformed("timestamp") }
+    }
+    if at >= s.len() { fail malformed("timestamp") }
+    let offset: i64 = 0
+    let sign = s.byte(at)
+    if sign == 'Z' {
+        at += 1
+    } else if sign == '+' || sign == '-' {
+        let hours = fixed_digits(s, at + 1, 2)?
+        expect_byte(s, at + 3, ':')?
+        let minutes = fixed_digits(s, at + 4, 2)?
+        if hours > 23 || minutes > 59 { fail malformed("timestamp") }
+        offset = hours * 3600 + minutes * 60
+        if sign == '-' { offset = -offset }
+        at += 6
+    } else {
+        fail malformed("timestamp")
+    }
+    if at != s.len() { fail malformed("timestamp") }
+    let seconds = days_from_civil(year, month, day) * DAY + hour * 3600 + minute * 60 + second - offset
+    new_timestamp(seconds, nanos)?
+}
+
+priv fn push_padded(mut out: str, n: i64, width: u64) {
+    let digits = "$n"
+    for _i in digits.len()..width { out.push("0") }
+    out.push(digits)
+}
+
+/// Appends `.` and nine digits without trailing zeros, or nothing for 0.
+priv fn push_fraction(mut out: str, nanos: i64) {
+    if nanos == 0 { return }
+    let digits = ""
+    push_padded(mut digits, nanos, 9)
+    let end = digits.len()
+    while digits.byte(end - 1) == '0' { end -= 1 }
+    out.push(".")
+    out.push(digits[0..end])
+}
+
+priv fn show_timestamp(t: Timestamp) -> str {
+    let date = civil_from_days(floor_div(t.seconds, DAY))
+    let time = floor_mod(t.seconds, DAY)
+    let out = ""
+    push_padded(mut out, date.year, 4)
+    out.push("-")
+    push_padded(mut out, date.month, 2)
+    out.push("-")
+    push_padded(mut out, date.day, 2)
+    out.push("T")
+    push_padded(mut out, time / 3600, 2)
+    out.push(":")
+    push_padded(mut out, time / 60 % 60, 2)
+    out.push(":")
+    push_padded(mut out, time % 60, 2)
+    push_fraction(mut out, t.nanos)
+    out.push("Z")
+    out
+}
+
+priv fn show_duration(d: Duration) -> str {
+    let out = if d.seconds < 0 || d.nanos < 0 { "-" } else { "" }
+    out.push("${d.seconds.abs()}")
+    push_fraction(mut out, d.nanos.abs())
+    out.push("s")
+    out
+}
+
+/// Nanoseconds in the unit at `at`, and the unit's length; 0 and 0 when there is none.
+priv fn unit_at(s: str, at: u64) -> (i64, u64) {
+    let rest: view str = s[at..s.len()]
+    if rest.starts_with("ns") { return (1, 2) }
+    if rest.starts_with("us") { return (1000, 2) }
+    // MICRO SIGN and GREEK SMALL LETTER MU, as Go accepts.
+    if rest.starts_with("\u{b5}s") || rest.starts_with("\u{3bc}s") { return (1000, 3) }
+    if rest.starts_with("ms") { return (1000000, 2) }
+    if rest.starts_with("s") { return (NANOS, 1) }
+    if rest.starts_with("m") { return (60 * NANOS, 1) }
+    if rest.starts_with("h") { return (3600 * NANOS, 1) }
+    (0, 0)
+}
+
+priv fn parse_duration(s: str) -> Duration fails { Fault } {
+    let at: u64 = 0
+    let negative = false
+    if s.len() > 0 && (s.byte(0) == '-' || s.byte(0) == '+') {
+        negative = s.byte(0) == '-'
+        at = 1
+    }
+    if at == s.len() { fail malformed("duration") }
+    if at + 1 == s.len() && s.byte(at) == '0' { return Duration { seconds: 0, nanos: 0 } }
+    let seconds: i64 = 0
+    let nanos: i64 = 0
+    while at < s.len() {
+        let from = at
+        let whole: u64 = 0
+        while at < s.len() && is_digit(s.byte(at)) {
+            if whole > (std.u64.MAX - 9) / 10 { fail overflow("duration") }
+            whole = whole * 10 + (s.byte(at) - '0').to_u64()
+            at += 1
+        }
+        let digits = at - from
+        let fraction_from = at
+        let fraction_to = at
+        if at < s.len() && s.byte(at) == '.' {
+            at += 1
+            fraction_from = at
+            while at < s.len() && is_digit(s.byte(at)) { at += 1 }
+            fraction_to = at
+            digits += fraction_to - fraction_from
+        }
+        if digits == 0 || !s.is_char_boundary(at) { fail malformed("duration") }
+        let (unit, width) = unit_at(s, at)
+        if width == 0 { fail malformed("duration") }
+        at += width
+        if unit >= NANOS {
+            if whole > MAX_DURATION.to_u64() { fail overflow("duration") }
+            seconds += whole.to_i64() * (unit / NANOS)
+        } else {
+            let per_second = (NANOS / unit).to_u64()
+            seconds += (whole / per_second).to_i64()
+            nanos += (whole % per_second).to_i64() * unit
+        }
+        // Ten-thousandths of a nanosecond keep every digit that can matter exact.
+        let place = unit * 10000
+        let part: i64 = 0
+        for i in fraction_from..fraction_to {
+            place /= 10
+            part += (s.byte(i) - '0').to_i64() * place
+        }
+        nanos += part / 10000
+        seconds += nanos / NANOS
+        nanos %= NANOS
+        if seconds > MAX_DURATION { fail overflow("duration") }
+    }
+    if negative { new_duration(-seconds, -nanos)? } else { new_duration(seconds, nanos)? }
+}
+
+/// The offset in seconds of `UTC`, `+HH:MM`, `-HH:MM` or `HH:MM`.
+priv fn parse_zone(zone: str) -> i64 fails { Fault } {
+    if zone == "UTC" { return 0 }
+    let signed = zone.len() > 0 && (zone.byte(0) == '+' || zone.byte(0) == '-')
+    let at: u64 = if signed { 1 } else { 0 }
+    let shaped = zone.len() == at + 5 && zone.byte(at + 2) == ':'
+    if !shaped {
+        fail Fault { kind: .InvalidArgument, detail: "unknown time zone: only UTC and fixed offsets are supported" }
+    }
+    let offset = try {
+        let hours = fixed_digits(zone, at, 2)?
+        let minutes = fixed_digits(zone, at + 3, 2)?
+        if hours > 23 || minutes > 59 { fail malformed("time zone") }
+        hours * 3600 + minutes * 60
+    } catch { _ => fail malformed("time zone") }
+    if zone.byte(0) == '-' { -offset } else { offset }
+}
+
+/// The parts of a timestamp or duration that `getHours()` and its relatives return.
+@derive(Copy, Eq, Show, std.Variants)
+priv enum TimeField { FullYear, Month, DayOfYear, DayOfMonth, Date, DayOfWeek, Hours, Minutes, Seconds, Milliseconds }
+
+priv fn timestamp_field(t: Timestamp, field: TimeField, offset: i64) -> i64 {
+    let local = t.seconds + offset
+    let days = floor_div(local, DAY)
+    let time = floor_mod(local, DAY)
+    let date = civil_from_days(days)
+    match field {
+        .FullYear => date.year
+        .Month => date.month - 1
+        .DayOfYear => days - days_from_civil(date.year, 1, 1)
+        .DayOfMonth => date.day - 1
+        .Date => date.day
+        .DayOfWeek => floor_mod(days + 4, 7)
+        .Hours => time / 3600
+        .Minutes => time / 60 % 60
+        .Seconds => time % 60
+        .Milliseconds => t.nanos / 1000000
+    }
+}
+
+/// `getHours()`, `getMinutes()` and `getSeconds()` convert the whole duration;
+/// `getMilliseconds()` returns only the part below a second. The others don't apply.
+priv fn duration_field(d: Duration, field: TimeField) -> Option<i64> {
+    match field {
+        .Hours => .Some(d.seconds / 3600)
+        .Minutes => .Some(d.seconds / 60)
+        .Seconds => .Some(d.seconds)
+        .Milliseconds => .Some(d.nanos / 1000000)
+        _ => .None
+    }
+}

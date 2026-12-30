@@ -1,0 +1,116 @@
+/// Errors and limits shared by the parser and the evaluator.
+namespace cel
+
+/// A place in the source text. `line` and `column` start at 1, and `column` counts code points.
+@derive(Copy, Eq, Show)
+pub struct Position {
+    pub offset: u64
+    pub line: u64
+    pub column: u64
+}
+
+/// What went wrong, for callers that branch on it.
+@derive(Copy, Eq, Show)
+pub enum Error.Kind {
+    /// The source is not a CEL expression.
+    Syntax
+    /// The source uses a part of CEL that this library doesn't implement.
+    Unsupported
+    /// The source is longer than `Limits.max_source_bytes`.
+    SourceTooLong
+    /// The source nests deeper than `Limits.max_depth`, or the type of a part of it nests too deep.
+    NestingTooDeep
+    /// Evaluation used up `Limits.max_cost`, or checking types used up `Limits.max_check_cost`.
+    CostExceeded
+    /// A bound value nests deeper than `MAX_VALUE_DEPTH`, or a macro variable holds a value built
+    /// even deeper than that.
+    ValueTooDeep
+    /// A bound name is not an identifier or a dotted path of them.
+    InvalidName
+    /// A name is neither bound nor a type.
+    UndeclaredReference
+    /// No function has this name and call style.
+    UnknownFunction
+    /// The function or operator doesn't take arguments of these types.
+    NoSuchOverload
+    /// The map has no such key.
+    NoSuchKey
+    /// The list index is negative or past the end.
+    IndexOutOfBounds
+    /// Integer division or remainder by zero.
+    DivideByZero
+    /// The result doesn't fit its type.
+    Overflow
+    /// The argument has the right type but can't be converted.
+    InvalidArgument
+    /// A map key is not a bool, int, uint or string.
+    InvalidKey
+    /// Two keys of one map are equal.
+    DuplicateKey
+}
+
+/// A failed compilation or evaluation.
+///
+/// `detail` names types, functions, variables and fields from the expression. It never contains
+/// a bound value or a map key that was computed, so it can go to a log.
+@derive(Eq, Show)
+pub struct Error {
+    pub kind: Error.Kind
+    /// Where in the source it happened; `.None` for errors in building a value or an `Env`.
+    pub at: Option<Position>
+    pub detail: str
+}
+
+/// Whether a limit stopped the work, rather than something the expression did. `&&`, `||`, `all`
+/// and `exists` never absorb these.
+pub fn Error.is_limit(e: Error) -> bool {
+    e.kind is .SourceTooLong | .NestingTooDeep | .CostExceeded | .ValueTooDeep
+}
+
+/// One line for people: `1:5: no such overload: int + string`.
+pub fn Error.message(e: Error) -> str {
+    match e.at {
+        .Some(p) => "${p.line}:${p.column}: ${e.detail}"
+        .None => e.detail.clone()
+    }
+}
+
+/// An error before the evaluator knows where it happened.
+@derive(Eq, Show)
+priv struct Fault { kind: Error.Kind, detail: str }
+
+priv fn placed(move f: Fault, at: Position) -> Error {
+    let Fault { kind, detail } = move f
+    Error { kind, at: .Some(at), detail }
+}
+
+priv fn unplaced(move f: Fault) -> Error {
+    let Fault { kind, detail } = move f
+    Error { kind, at: .None, detail }
+}
+
+/// The deepest `Limits.max_depth` that takes effect. A larger setting counts as this one, because
+/// the parser and the evaluator recurse and the stack is finite.
+pub const DEPTH_CEILING: u64 = 200
+
+/// How deep a value bound with `Env.bind` may nest.
+pub const MAX_VALUE_DEPTH: u64 = 100
+
+/// How deep a value may nest when an expression reads it from a name. Nested macros could
+/// otherwise wrap a value once per level again and again, until walking it exhausts the stack.
+priv const READ_DEPTH: u64 = 200
+
+/// Bounds on what an expression may cost. Going over one fails with a typed `Error`.
+@derive(Copy, Eq, Show)
+pub struct Limits {
+    /// Longest source text, in bytes.
+    pub max_source_bytes: u64 = 65536
+    /// Deepest nesting of the parsed expression. `a + b + c` nests twice; `a || b || c` once.
+    pub max_depth: u64 = 100
+    /// Units of work for one evaluation. Each step costs one, and copying or searching a value
+    /// costs one for each element and each 16 bytes of text.
+    pub max_cost: u64 = 1000000
+    /// Units of work for the type checker, when there are declarations. Most parts of an expression
+    /// take less than fifty.
+    pub max_check_cost: u64 = 1000000
+}

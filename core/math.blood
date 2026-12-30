@@ -1,0 +1,92 @@
+/// The math library: extremes, rounding and bit operations.
+namespace cel
+
+priv fn math_call(f: LibraryFn, args: [Value], mut left: u64) -> Value fails { Fault } {
+    let what = library_name(f)
+    let wanted: u64 = match f {
+        .Least | .Greatest => return extreme(f, args, mut left)?
+        .BitAnd | .BitOr | .BitXor | .ShiftLeft | .ShiftRight => 2
+        _ => 1
+    }
+    if args.len() != wanted { fail no_overload(what, args) }
+    match f {
+        .Ceil | .Floor | .Round | .Trunc | .IsNaN | .IsInf | .IsFinite => {
+            let .Double(x) = args[0] else { fail no_overload(what, args) }
+            match f {
+                .Ceil => .Double(x.ceil())
+                .Floor => .Double(x.floor())
+                .Round => .Double(x.round())
+                .Trunc => .Double(x.trunc())
+                .IsNaN => .Bool(x.is_nan())
+                .IsInf => .Bool(x.is_infinite())
+                _ => .Bool(!x.is_nan() && !x.is_infinite())
+            }
+        }
+        .Abs => match args[0] {
+            .Int(n) => .Int(if n == std.i64.MIN { fail overflow("int result") } else { n.abs() })
+            .Uint(n) => .Uint(n)
+            .Double(x) => .Double(x.abs())
+            _ => fail no_overload(what, args)
+        }
+        .Sign => match args[0] {
+            .Int(n) => .Int(if n > 0 { 1 } else if n < 0 { -1 } else { 0 })
+            .Uint(n) => .Uint(if n > 0 { 1 } else { 0 })
+            .Double(x) => .Double(if x.is_nan() { x } else if x > 0.0 { 1.0 } else if x < 0.0 { -1.0 } else { 0.0 })
+            _ => fail no_overload(what, args)
+        }
+        .Sqrt => match args[0] {
+            .Int(n) => .Double(n.to_f64().sqrt())
+            .Uint(n) => .Double(n.to_f64().sqrt())
+            .Double(x) => .Double(x.sqrt())
+            _ => fail no_overload(what, args)
+        }
+        .BitNot => match args[0] {
+            .Int(n) => .Int(-1 - n)
+            .Uint(n) => .Uint(std.u64.MAX - n)
+            _ => fail no_overload(what, args)
+        }
+        .ShiftLeft | .ShiftRight => shift_bits(f, args)?
+        _ => match (args[0], args[1]) {
+            (.Int(x), .Int(y)) => .Int(match f { .BitAnd => x & y, .BitOr => x | y, _ => x ^ y })
+            (.Uint(x), .Uint(y)) => .Uint(match f { .BitAnd => x & y, .BitOr => x | y, _ => x ^ y })
+            _ => fail no_overload(what, args)
+        }
+    }
+}
+
+/// Shifts the 64 bits, filling with zeros even for a negative int. 64 places or more leave 0.
+priv fn shift_bits(f: LibraryFn, args: [Value]) -> Value fails { Fault } {
+    let .Int(by) = args[1] else { fail no_overload(library_name(f), args) }
+    let bits = match args[0] {
+        .Int(n) => n.to_u64()
+        .Uint(n) => n
+        _ => fail no_overload(library_name(f), args)
+    }
+    if by < 0 { fail Fault { kind: .InvalidArgument, detail: "${library_name(f)}: the offset is negative" } }
+    let out = if by >= 64 {
+        0
+    } else if f is .ShiftLeft {
+        bits << by.to_u64()
+    } else {
+        bits >> by.to_u64()
+    }
+    if args[0] is .Int(_) { .Int(out.to_i64()) } else { .Uint(out) }
+}
+
+/// `math.least` and `math.greatest` over their arguments, or over one list.
+priv fn extreme(f: LibraryFn, args: [Value], mut left: u64) -> Value fails { Fault } {
+    let what = library_name(f)
+    let items: [Value] = if args.len() == 1 && args[0] is .List(list) { list.view_of() } else { args }
+    if items.len() == 0 { fail Fault { kind: .InvalidArgument, detail: "$what needs at least one number" } }
+    spend(mut left, items.len())?
+    let best: u64 = 0
+    for i in 0..items.len() {
+        if !(items[i] is .Int(_) | .Uint(_) | .Double(_)) { fail no_overload(what, [type_only(items[i])]) }
+        match compare(items[i], items[best]) {
+            .Ordered(o) => if (f is .Least && o is .Less) || (f is .Greatest && o is .Greater) { best = i }
+            // A single NaN is its own extreme.
+            _ => if items.len() > 1 { fail Fault { kind: .InvalidArgument, detail: "$what: NaN has no order" } }
+        }
+    }
+    items[best].clone()
+}

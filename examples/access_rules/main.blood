@@ -1,0 +1,123 @@
+/// Checks a few requests against rules written in CEL.
+namespace access_rules
+
+/// Compiled once, evaluated for every request.
+struct Rule { name: str, condition: cel.Program }
+
+/// `shares_team(a, b)`: whether two addresses such as `ada@red.example` have the same domain.
+fn shares_team(args: [cel.Value]) -> Result<cel.Value, cel.Error> {
+    if args[0] is .String(a) && args[1] is .String(b) {
+        let (x, y) = (a.find("@") ?? a.len(), b.find("@") ?? b.len())
+        if x < a.len() && y < b.len() { return .Ok(.Bool(a[x..a.len()] == b[y..b.len()])) }
+    }
+    .Err(cel.Error.new(.InvalidArgument, "shares_team needs two addresses"))
+}
+
+/// What a rule may use. The checker refuses anything else before a rule runs.
+fn rule_options() -> cel.Options fails { cel.Error } {
+    let declarations = cel.Declarations.new()
+    declarations.declare("request", cel.Type.map(.String, .Dyn))?
+    declarations.declare("resource", cel.Type.map(.String, .Dyn))?
+    cel.Options {
+        functions: [cel.Function { name: "shares_team", parameters: [.String, .String], result: .Bool, cost: 5, run: shares_team }],
+        declarations: .Some(move declarations),
+    }
+}
+
+/// Compiles a condition and insists that it gives a yes or a no.
+fn load_condition(source: str, options: cel.Options) -> cel.Program fails { cel.Error } {
+    let program = cel.compile_with(source, options)?
+    if program.result_type() is .Some(.Bool) { return program }
+    fail cel.Error.new(.InvalidArgument, "a rule has to be a condition")
+}
+
+fn load_rules() -> Vec<Rule> fails { cel.Error } {
+    let options = rule_options()?
+    [
+        Rule {
+            name: "owners edit their documents",
+            condition: load_condition("request.action == 'edit' && request.user.id == resource.owner", options)?,
+        }
+        Rule {
+            name: "staff read in the morning",
+            condition: load_condition(
+                "request.action == 'read' && 'staff' in request.user.roles && request.time.getHours() < 12", options,
+            )?,
+        }
+        Rule {
+            name: "teams read together",
+            condition: load_condition("request.action == 'read' && shares_team(request.user.id, resource.owner)", options)?,
+        }
+        Rule {
+            name: "small public files are open",
+            condition: load_condition("has(resource.public) && resource.public && resource.size < 10 * 1024", options)?,
+        }
+    ]
+}
+
+struct Request { user: str, role: str, action: str, time: str }
+
+fn describe_request(r: Request) -> cel.Value fails { cel.Error } {
+    cel.Value.object([
+        ("action", .String(r.action.clone())),
+        ("time", .Timestamp(cel.Timestamp.parse(r.time)?)),
+        ("user", cel.Value.object([("id", .String(r.user.clone())), ("roles", .List([.String(r.role.clone())]))])?),
+    ])?
+}
+
+/// What the rules say about the request in `env`. A rule that fails allows nothing.
+fn decide(rules: [Rule], env: cel.Env) -> str {
+    let notes = ""
+    for rule in rules {
+        match try rule.condition.eval_bool(env) {
+            .Ok(true) => return "allowed, ${rule.name}"
+            .Ok(false) => ()
+            .Err(e) => notes.push(" (${rule.name}: ${e.message()})")
+        }
+    }
+    "denied$notes"
+}
+
+fn build_report() -> str fails { cel.Error } {
+    let rules = load_rules()?
+    let out = ""
+    let env = cel.Env.new()
+    env.bind("resource", cel.Value.object([("owner", .String("ada@red.example")), ("size", .Int(20480))])?)?
+    for r in [
+        Request { user: "ada@red.example", role: "guest", action: "edit", time: "2026-01-05T22:00:00Z" },
+        Request { user: "cem@red.example", role: "guest", action: "read", time: "2026-01-05T22:00:00Z" },
+        Request { user: "bob@blue.example", role: "staff", action: "read", time: "2026-01-05T10:30:00Z" },
+        Request { user: "bob@blue.example", role: "staff", action: "read", time: "2026-01-05T23:30:00Z" },
+        Request { user: "eve@blue.example", role: "guest", action: "edit", time: "2026-01-05T10:30:00Z" },
+    ] {
+        env.bind("request", describe_request(r)?)?
+        out.push("${r.user} ${r.action} at ${r.time}: ${decide(rules, env)}\n")
+    }
+
+    // Mistakes show when a rule is loaded, even in a part that seldom runs.
+    let options = rule_options()?
+    for source in ["request.action == 'edit' || resorce.public", "shares_team(request.user.id, 7)", "size(request.user.roles)"] {
+        let outcome = try { load_condition(source, options)?; "loaded" } catch { e => e.message() }
+        out.push("$source\n  gives $outcome\n")
+    }
+
+    // An expression from a stranger can't run away, and a broken one says where it broke.
+    let limits = cel.Limits { max_cost: 10000 }
+    for source in [
+        "[1,2,3,4,5,6,7,8,9].all(a, [1,2,3,4,5,6,7,8,9].all(b, [1,2,3,4,5,6,7,8,9].all(c, a * b * c > 0)))",
+        "request.user.id = 'ada'",
+    ] {
+        let outcome = try {
+            let value = cel.compile_with(source, cel.Options { limits })?.eval_with(env, limits)?
+            "a ${value.type_name()}"
+        } catch { e => e.message() }
+        out.push("$source\n  gives $outcome\n")
+    }
+    out
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let (text, code): (str, u8) = try { (build_report()?, 0) } catch { cel.Error { detail, .. } => ("error: $detail\n", 1) }
+    std.sys.Stdio.write_out(text)?
+    code
+}

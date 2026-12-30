@@ -1,0 +1,232 @@
+/// The functions of the opt-in libraries: their names, and which file runs each.
+namespace cel
+
+@derive(Copy, Eq, Show, std.Variants)
+priv enum LibraryFn {
+    // Strings
+    CharAt, IndexOf, LastIndexOf, Join, LowerAscii, UpperAscii, Quote, Replace, Split, Substring, Trim, Format
+    // Math
+    Least, Greatest, Ceil, Floor, Round, Trunc, Abs, Sign, Sqrt, IsNaN, IsInf, IsFinite
+    BitAnd, BitOr, BitXor, BitNot, ShiftLeft, ShiftRight
+    // Sets
+    SetsContains, SetsEquivalent, SetsIntersects
+    // Lists
+    Range, Slice, Flatten, Sort, Distinct
+    // Optionals
+    OptionalOf, OptionalNone, OfNonZeroValue, Unwrap, HasValue, GetValue, Or, OrValue, First, Last
+    // Regex
+    RegexExtract, RegexExtractAll, RegexReplace
+    // Network
+    Ip, Cidr, IsIp, IsCidr, IsCanonical, ContainsIp, ContainsCidr, IpOf, Masked, PrefixLength, IsMask, Family
+    IsUnspecified, IsLoopback, IsGlobalUnicast, IsLinkLocalMulticast, IsLinkLocalUnicast
+    // Encoders
+    Base64Encode, Base64Decode
+}
+
+/// The library function `name` when called in this style, and the library it belongs to.
+priv fn library_function(name: str, style: Style) -> Option<(Library, LibraryFn)> {
+    let found: (Library, LibraryFn) = match style {
+        .Method => match name {
+            "charAt" => (.Strings, .CharAt)
+            "indexOf" => (.Strings, .IndexOf)
+            "lastIndexOf" => (.Strings, .LastIndexOf)
+            "join" => (.Strings, .Join)
+            "lowerAscii" => (.Strings, .LowerAscii)
+            "upperAscii" => (.Strings, .UpperAscii)
+            "replace" => (.Strings, .Replace)
+            "split" => (.Strings, .Split)
+            "substring" => (.Strings, .Substring)
+            "trim" => (.Strings, .Trim)
+            "format" => (.Strings, .Format)
+            "slice" => (.Lists, .Slice)
+            "flatten" => (.Lists, .Flatten)
+            "sort" => (.Lists, .Sort)
+            "distinct" => (.Lists, .Distinct)
+            "hasValue" => (.Optionals, .HasValue)
+            "value" => (.Optionals, .GetValue)
+            "or" => (.Optionals, .Or)
+            "orValue" => (.Optionals, .OrValue)
+            "unwrapOpt" => (.Optionals, .Unwrap)
+            "first" => (.Optionals, .First)
+            "last" => (.Optionals, .Last)
+            "containsIP" => (.Network, .ContainsIp)
+            "containsCIDR" => (.Network, .ContainsCidr)
+            "family" => (.Network, .Family)
+            "isUnspecified" => (.Network, .IsUnspecified)
+            "isLoopback" => (.Network, .IsLoopback)
+            "isGlobalUnicast" => (.Network, .IsGlobalUnicast)
+            "isLinkLocalMulticast" => (.Network, .IsLinkLocalMulticast)
+            "isLinkLocalUnicast" => (.Network, .IsLinkLocalUnicast)
+            "ip" => (.Network, .IpOf)
+            "masked" => (.Network, .Masked)
+            "prefixLength" => (.Network, .PrefixLength)
+            "isMask" => (.Network, .IsMask)
+            _ => return .None
+        }
+        .Global => match name {
+            "strings.quote" => (.Strings, .Quote)
+            "math.least" => (.Math, .Least)
+            "math.greatest" => (.Math, .Greatest)
+            "math.ceil" => (.Math, .Ceil)
+            "math.floor" => (.Math, .Floor)
+            "math.round" => (.Math, .Round)
+            "math.trunc" => (.Math, .Trunc)
+            "math.abs" => (.Math, .Abs)
+            "math.sign" => (.Math, .Sign)
+            "math.sqrt" => (.Math, .Sqrt)
+            "math.isNaN" => (.Math, .IsNaN)
+            "math.isInf" => (.Math, .IsInf)
+            "math.isFinite" => (.Math, .IsFinite)
+            "math.bitAnd" => (.Math, .BitAnd)
+            "math.bitOr" => (.Math, .BitOr)
+            "math.bitXor" => (.Math, .BitXor)
+            "math.bitNot" => (.Math, .BitNot)
+            "math.bitShiftLeft" => (.Math, .ShiftLeft)
+            "math.bitShiftRight" => (.Math, .ShiftRight)
+            "sets.contains" => (.Sets, .SetsContains)
+            "sets.equivalent" => (.Sets, .SetsEquivalent)
+            "sets.intersects" => (.Sets, .SetsIntersects)
+            "lists.range" => (.Lists, .Range)
+            "optional.of" => (.Optionals, .OptionalOf)
+            "optional.none" => (.Optionals, .OptionalNone)
+            "optional.ofNonZeroValue" => (.Optionals, .OfNonZeroValue)
+            "optional.unwrap" => (.Optionals, .Unwrap)
+            "ip" => (.Network, .Ip)
+            "cidr" => (.Network, .Cidr)
+            "isIP" => (.Network, .IsIp)
+            "isCIDR" => (.Network, .IsCidr)
+            "ip.isCanonical" => (.Network, .IsCanonical)
+            "regex.extract" => (.Regex, .RegexExtract)
+            "regex.extractAll" => (.Regex, .RegexExtractAll)
+            "regex.replace" => (.Regex, .RegexReplace)
+            "base64.encode" => (.Encoders, .Base64Encode)
+            "base64.decode" => (.Encoders, .Base64Decode)
+            _ => return .None
+        }
+    }
+    .Some(found)
+}
+
+/// The function `name` means with these libraries on.
+priv fn find_library_function(libraries: [Library], name: str, style: Style) -> Option<Builtin> {
+    if name == "reverse" && style == .Method {
+        let (strings, lists) = (is_on(libraries, .Strings), is_on(libraries, .Lists))
+        return if strings || lists { .Some(.Reverse { strings, lists }) } else { .None }
+    }
+    match library_function(name, style) {
+        .Some((library, f)) if is_on(libraries, library) => .Some(.Library(f))
+        _ => .None
+    }
+}
+
+/// The name for error messages.
+priv fn library_name(f: LibraryFn) -> str {
+    match f {
+        .CharAt => "charAt"
+        .IndexOf => "indexOf"
+        .LastIndexOf => "lastIndexOf"
+        .Join => "join"
+        .LowerAscii => "lowerAscii"
+        .UpperAscii => "upperAscii"
+        .Quote => "strings.quote"
+        .Replace => "replace"
+        .Split => "split"
+        .Substring => "substring"
+        .Trim => "trim"
+        .Format => "format"
+        .Least => "math.least"
+        .Greatest => "math.greatest"
+        .Ceil => "math.ceil"
+        .Floor => "math.floor"
+        .Round => "math.round"
+        .Trunc => "math.trunc"
+        .Abs => "math.abs"
+        .Sign => "math.sign"
+        .Sqrt => "math.sqrt"
+        .IsNaN => "math.isNaN"
+        .IsInf => "math.isInf"
+        .IsFinite => "math.isFinite"
+        .BitAnd => "math.bitAnd"
+        .BitOr => "math.bitOr"
+        .BitXor => "math.bitXor"
+        .BitNot => "math.bitNot"
+        .ShiftLeft => "math.bitShiftLeft"
+        .ShiftRight => "math.bitShiftRight"
+        .SetsContains => "sets.contains"
+        .SetsEquivalent => "sets.equivalent"
+        .SetsIntersects => "sets.intersects"
+        .Range => "lists.range"
+        .Slice => "slice"
+        .Flatten => "flatten"
+        .Sort => "sort"
+        .Distinct => "distinct"
+        .OptionalOf => "optional.of"
+        .OptionalNone => "optional.none"
+        .OfNonZeroValue => "optional.ofNonZeroValue"
+        .Unwrap => "optional.unwrap"
+        .HasValue => "hasValue"
+        .GetValue => "value"
+        .Or => "or"
+        .OrValue => "orValue"
+        .First => "first"
+        .Last => "last"
+        .RegexExtract => "regex.extract"
+        .RegexExtractAll => "regex.extractAll"
+        .RegexReplace => "regex.replace"
+        .Ip => "ip"
+        .Cidr => "cidr"
+        .IsIp => "isIP"
+        .IsCidr => "isCIDR"
+        .IsCanonical => "ip.isCanonical"
+        .ContainsIp => "containsIP"
+        .ContainsCidr => "containsCIDR"
+        .Family => "family"
+        .IsUnspecified => "isUnspecified"
+        .IsLoopback => "isLoopback"
+        .IsGlobalUnicast => "isGlobalUnicast"
+        .IsLinkLocalMulticast => "isLinkLocalMulticast"
+        .IsLinkLocalUnicast => "isLinkLocalUnicast"
+        .IpOf => "ip"
+        .Masked => "masked"
+        .PrefixLength => "prefixLength"
+        .IsMask => "isMask"
+        .Base64Encode => "base64.encode"
+        .Base64Decode => "base64.decode"
+    }
+}
+
+/// Runs a library function. Each one takes the cost of its own work out of `left` as it goes.
+priv fn call_library(f: LibraryFn, move args: Vec<Value>, mut left: u64) -> Value fails { Fault } {
+    spend(mut left, 1)?
+    match f {
+        .CharAt | .IndexOf | .LastIndexOf | .Join | .LowerAscii | .UpperAscii | .Quote | .Replace | .Split
+            | .Substring | .Trim | .Format => string_call(f, args, mut left)?
+        .Least | .Greatest | .Ceil | .Floor | .Round | .Trunc | .Abs | .Sign | .Sqrt | .IsNaN | .IsInf | .IsFinite
+            | .BitAnd | .BitOr | .BitXor | .BitNot | .ShiftLeft | .ShiftRight => math_call(f, args, mut left)?
+        .SetsContains | .SetsEquivalent | .SetsIntersects => sets_call(f, args, mut left)?
+        .Range | .Slice | .Flatten | .Sort | .Distinct => list_call(f, move args, mut left)?
+        .OptionalOf | .OptionalNone | .OfNonZeroValue | .Unwrap | .HasValue | .GetValue | .Or | .OrValue | .First | .Last =>
+            optional_call(f, move args, mut left)?
+        .RegexExtract | .RegexExtractAll | .RegexReplace => regex_call(f, args, mut left)?
+        .Base64Encode | .Base64Decode => encoder_call(f, args, mut left)?
+        _ => network_call(f, args, mut left)?
+    }
+}
+
+priv fn encoder_call(f: LibraryFn, args: [Value], mut left: u64) -> Value fails { Fault } {
+    if args.len() != 1 { fail no_overload(library_name(f), args) }
+    match (f, args[0]) {
+        (.Base64Encode, .Bytes(b)) => {
+            spend(mut left, 2 * text_cost(b.len()))?
+            .String(std.enc.base64_str(b, .Standard))
+        }
+        (.Base64Decode, .String(s)) => {
+            spend(mut left, text_cost(s.len()))?
+            // Padding is optional, but wrong padding is still an error.
+            let alphabet: std.enc.Base64 = if s.contains("=") { .Standard } else { .StandardNoPad }
+            let fault = Fault { kind: .InvalidArgument, detail: "not valid base64" }
+            .Bytes(std.enc.base64_decode_vec_with(std.bytes.of_str(s), alphabet, .Strict) ?? fail move fault)
+        }
+        _ => fail no_overload(library_name(f), args)
+    }
+}

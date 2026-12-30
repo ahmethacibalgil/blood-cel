@@ -1,0 +1,160 @@
+/// The network library: IP addresses and CIDR ranges.
+namespace cel
+
+/// An IPv4 or IPv6 address, for a `Value.Ip`. An IPv4-mapped IPv6 address is not accepted, because
+/// it would be a second spelling of an IPv4 address that compares as different.
+@derive(Copy, Eq, Show)
+pub struct IpAddress {
+    priv v6: bool
+    /// The 128 bits, or an IPv4 address in the lowest 32.
+    priv high: u64
+    priv low: u64
+}
+
+/// Reads an address such as `10.0.0.1` or `2001:db8::1`, without a zone.
+pub fn IpAddress.parse(text: str) -> IpAddress fails { Error } {
+    try { read_ip(text)? } catch { f => fail unplaced(move f) }
+}
+
+/// The address in canonical form.
+pub fn IpAddress.text(a: IpAddress) -> str { ip_text(a) }
+
+/// A range of addresses such as `10.0.0.0/8`, for a `Value.Cidr`. It keeps the address as written,
+/// which need not be the first of the range.
+@derive(Copy, Eq, Show)
+pub struct IpRange {
+    priv address: IpAddress
+    /// How many leading bits the addresses in the range share.
+    priv bits: u64
+}
+
+/// Reads a range in CIDR notation.
+pub fn IpRange.parse(text: str) -> IpRange fails { Error } {
+    try { read_range(text)? } catch { f => fail unplaced(move f) }
+}
+
+/// The range in CIDR notation.
+pub fn IpRange.text(r: IpRange) -> str { "${ip_text(r.address)}/${r.bits}" }
+
+/// Whether `a` is in `r`. An address of the other family never is.
+pub fn IpRange.contains(r: IpRange, a: IpAddress) -> bool {
+    r.address.v6 == a.v6 && mask_ip(a, r.bits) == mask_ip(r.address, r.bits)
+}
+
+priv fn bad_address(what: str) -> Fault { Fault { kind: .InvalidArgument, detail: "not a valid $what" } }
+
+priv fn read_ip(text: str) -> IpAddress fails { Fault } {
+    match std.sys.IpAddr.parse(text) ?? fail bad_address("IP address") {
+        .V4(a) => IpAddress { v6: false, high: 0, low: a.bits().to_u64() }
+        .V6(a) => {
+            let (high, low): (u64, u64) = (0, 0)
+            let octets = a.octets()
+            for i in 0..8 {
+                high = high << 8 | octets[i].to_u64()
+                low = low << 8 | octets[i + 8].to_u64()
+            }
+            if high == 0 && low >> 32 == 0xffff { fail bad_address("IP address: it is an IPv4 address mapped to IPv6") }
+            IpAddress { v6: true, high, low }
+        }
+    }
+}
+
+priv fn read_range(text: str) -> IpRange fails { Fault } {
+    let slash = text.rfind("/") ?? fail bad_address("CIDR range")
+    let address = read_ip(text[0..slash]) ?? fail bad_address("CIDR range")
+    let digits = text[slash + 1..text.len()]
+    let end = run_end(digits, 0) { b => is_digit(b) }
+    if digits.len() == 0 || digits.len() > 3 || end < digits.len()
+        || (digits.len() > 1 && digits.byte(0) == '0') { fail bad_address("CIDR range") }
+    let bits = std.num.parse_u64(digits) ?? fail bad_address("CIDR range")
+    if bits > (if address.v6 { 128 } else { 32 }) { fail bad_address("CIDR range") }
+    IpRange { address, bits }
+}
+
+priv fn ip_text(a: IpAddress) -> str {
+    if !a.v6 { return std.sys.Ipv4Addr.from_bits(a.low.to_u32()).text() }
+    let octets: [u8; 16] = [0; 16]
+    for i in 0..8 {
+        octets[i] = (a.high >> (56 - 8 * i) & 0xff).to_u8()
+        octets[i + 8] = (a.low >> (56 - 8 * i) & 0xff).to_u8()
+    }
+    std.sys.Ipv6Addr.from_octets(octets).text()
+}
+
+/// Keeps the first `n` of 64 bits.
+priv fn keep_bits(x: u64, n: u64) -> u64 {
+    if n == 0 { 0 } else if n >= 64 { x } else { x >> (64 - n) << (64 - n) }
+}
+
+/// Clears the bits after the first `bits`.
+priv fn mask_ip(a: IpAddress, bits: u64) -> IpAddress {
+    if !a.v6 { return IpAddress { v6: false, high: 0, low: keep_bits(a.low, bits + 32) } }
+    IpAddress { v6: true, high: keep_bits(a.high, bits), low: if bits > 64 { keep_bits(a.low, bits - 64) } else { 0 } }
+}
+
+/// Whether the address is in the range that `text` spells for its own family.
+priv fn ip_within(a: IpAddress, v4: str, v6: str) -> bool {
+    match try read_range(if a.v6 { v6 } else { v4 }) { .Ok(r) => r.contains(a), .Err(_) => false }
+}
+
+priv fn is_loopback(a: IpAddress) -> bool { ip_within(a, "127.0.0.0/8", "::1/128") }
+
+priv fn is_unspecified(a: IpAddress) -> bool { a.high == 0 && a.low == 0 }
+
+priv fn is_link_local(a: IpAddress) -> bool { ip_within(a, "169.254.0.0/16", "fe80::/10") }
+
+/// As Go defines it: private addresses count, and so does any other that isn't special.
+priv fn is_global_unicast(a: IpAddress) -> bool {
+    !is_unspecified(a) && !is_loopback(a) && !is_link_local(a) && !ip_within(a, "224.0.0.0/4", "ff00::/8")
+        && (a.v6 || a.low != 0xffffffff)
+}
+
+priv fn network_call(f: LibraryFn, args: [Value], mut left: u64) -> Value fails { Fault } {
+    let what = library_name(f)
+    if args.len() == 0 { fail no_overload(what, args) }
+    if args[0] is .String(s) && args.len() == 1 {
+        spend(mut left, 2 + text_cost(s.len()))?
+        return match f {
+            .IsIp => .Bool((try read_ip(s)) is .Ok(_))
+            .IsCidr => .Bool((try read_range(s)) is .Ok(_))
+            .Ip => .Ip(read_ip(s)?)
+            .Cidr => .Cidr(read_range(s)?)
+            .IsCanonical => .Bool(ip_text(read_ip(s)?) == s)
+            _ => fail no_overload(what, args)
+        }
+    }
+    if args[0] is .Ip(a) && args.len() == 1 {
+        return match f {
+            .Family => .Int(if a.v6 { 6 } else { 4 })
+            .IsUnspecified => .Bool(is_unspecified(a))
+            .IsLoopback => .Bool(is_loopback(a))
+            .IsGlobalUnicast => .Bool(is_global_unicast(a))
+            .IsLinkLocalMulticast => .Bool(ip_within(a, "224.0.0.0/24", "ff02::/16"))
+            .IsLinkLocalUnicast => .Bool(is_link_local(a))
+            _ => fail no_overload(what, args)
+        }
+    }
+    let .Cidr(range) = args[0] else { fail no_overload(what, args) }
+    if args.len() == 1 {
+        return match f {
+            .IpOf => .Ip(range.address)
+            .Masked => .Cidr(IpRange { address: mask_ip(range.address, range.bits), bits: range.bits })
+            .PrefixLength => .Int(range.bits.to_i64())
+            .IsMask => .Bool(mask_ip(range.address, range.bits) == range.address)
+            _ => fail no_overload(what, args)
+        }
+    }
+    if args.len() != 2 { fail no_overload(what, args) }
+    if args[1] is .String(s) { spend(mut left, 2 + text_cost(s.len()))? }
+    match f {
+        .ContainsIp => {
+            let a = match args[1] { .Ip(a) => a, .String(s) => read_ip(s)?, _ => fail no_overload(what, args) }
+            .Bool(range.contains(a))
+        }
+        .ContainsCidr => {
+            let r = match args[1] { .Cidr(r) => r, .String(s) => read_range(s)?, _ => fail no_overload(what, args) }
+            .Bool(range.bits <= r.bits && range.contains(r.address))
+        }
+        _ => fail no_overload(what, args)
+    }
+}

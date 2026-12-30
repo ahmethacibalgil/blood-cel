@@ -1,0 +1,72 @@
+/// Tests for the tokenizer, the parser and the places that errors point to.
+namespace cel
+
+/// `line:column kind` of the error in compiling or evaluating `source`.
+priv fn failure(source: str) -> str {
+    try {
+        let _ = eval(source, Env.new())?
+        "none"
+    } catch {
+        Error { kind, at, .. } => match at {
+            .Some(p) => "${p.line}:${p.column} $kind"
+            .None => "$kind"
+        }
+    }
+}
+
+test "errors point at their place" {
+    for c in [
+        ("1 +", "1:4 Kind.Syntax"),
+        ("1 + * 2", "1:5 Kind.Syntax"),
+        ("'é' + nope", "1:7 Kind.UndeclaredReference"),
+        ("1 +\n  nope", "2:3 Kind.UndeclaredReference"),
+        ("true &&\r\n// a comment\n 1 / 0 > 0", "3:4 Kind.DivideByZero"),
+        ("[1, 2", "1:6 Kind.Syntax"),
+        ("(1))", "1:4 Kind.Syntax"),
+        ("f(1)", "1:1 Kind.UnknownFunction"),
+        ("'a'.g(1)", "1:5 Kind.UnknownFunction"),
+        ("1 @ 2", "1:3 Kind.Syntax"),
+        ("a.b{c: 1}", "1:4 Kind.Unsupported"),
+    ] {
+        assert "${c.0} gives ${failure(c.0)}" == "${c.0} gives ${c.1}"
+    }
+    let e = match try compile("é\n  ?") {
+        .Ok(_) => return assert false
+        .Err(e) => move e
+    }
+    assert e.at == .Some(Position { offset: 0, line: 1, column: 1 })
+}
+
+test "refused syntax" {
+    for source in [
+        "", " ", "()", "1 2", "a.", ".", "a.1", "[,1]", "[1,,2]", "{1}", "{1:}", "{,1:2}", "f(,)", "f(1,)", "a ? b", "a ? : c",
+        "a = 1", "a & b", "a | b", "a =! b", "for", "x.y.if.()", "if + 1", "'abc", "'a\nb'", "\"a'", "'''a''", r"'\q'", r"'\x4'",
+        r"'\400'", r"'\ud800'", r"'\U00110000'", r"b'\u00e9'", "0x", "1e", "1.", "true ? true ? 1 : 2 : 3", "1ee3", "18446744073709551616u",
+        "9223372036854775808", "1u1", "`a`", "a.`b+c`", "a.``", "a.`b", "!", "-", "+1", "a !b", "!-!a", "a..b", "has()",
+        "has(a)", "has(a[0])", "has(a.b, c)", "a.b(1)(2)", "[].map(x)", "[].map()", "[].all(1, true)", "[].all(x, true, true)", "[].map(x, 1, 2, 3)",
+        "\u{0}", "é", "1 // only a comment\n +",
+    ] {
+        let got = try { let _ = compile(source)?; "accepted" } catch { e => "${e.kind}" }
+        assert "$source: $got" == "$source: Kind.Syntax"
+    }
+}
+
+test "accepted syntax" {
+    for source in [
+        "[1,]", "{1: 2,}", "[]", "{}", "a.for", "a.in_", "a.`b-c`", "a.`for`", ".a", "1.5e-3", ".5", "0xFFu", "-0x1", "- -1", "!!!a",
+        "r'\\'", "R\"\"\"a\nb\"\"\"", "bR'\\'", "a // comment", "\ta\n\r\u{c} + b", "a?b:c?d:e", "x.has(1)", "1.e3", "a in b in c",
+    ] {
+        let got = try { let _ = compile(source)?; "accepted" } catch { e => e.message() }
+        assert "$source: $got" == "$source: accepted"
+    }
+}
+
+test "literals" {
+    for c in [
+        ("0x1F", "31"), ("-0x8000000000000000", "-9223372036854775808"), ("0xffffffffffffffffu", "18446744073709551615u"),
+        ("1e3", "1000.0"), (".5", "0.5"), (r"'\a\b\f\n\r\t\v'.size()", "7"), (r"'\U0001F600'.size()", "1"), (r"'\?\`\'\x22'", "'?`'\"'"),
+        (r"b'\u{0}'", "Kind.Syntax"), ("b'é'.size()", "2"), ("'a\\\\b'.size()", "3"),
+    ] {
+        assert "${c.0} gives ${run(c.0)}" == "${c.0} gives ${c.1}"
+    }
+}

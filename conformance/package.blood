@@ -1,0 +1,9 @@
+/// Runs the official CEL conformance suite against `cel`. A program, not part of the library.
+Package {
+    name: "conformance"
+    entry: "conformance.main"
+    caps: [.Env, .Fs, .Stdio]
+    deps: [
+        Dep { name: "cel" }
+    ]
+}

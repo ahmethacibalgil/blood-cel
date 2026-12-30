@@ -1,0 +1,10 @@
+/// Decides access requests with CEL conditions. Only this program needs `.Stdio`; `cel` has no
+/// capabilities.
+Package {
+    name: "access_rules"
+    entry: "access_rules.main"
+    caps: [.Stdio]
+    deps: [
+        Dep { name: "cel" }
+    ]
+}

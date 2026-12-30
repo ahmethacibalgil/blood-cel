@@ -1,0 +1,5 @@
+/// `blood-cel`: a Common Expression Language (CEL) engine in pure Blood.
+Workspace {
+    toolchain: "0.0.26"
+    members: ["core", "conformance", "benchmarks", "examples/*"]
+}

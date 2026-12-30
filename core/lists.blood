@@ -1,0 +1,127 @@
+/// The lists and sets libraries.
+namespace cel
+
+/// The longest list `lists.range` makes, as in cel-go.
+priv const MAX_RANGE: i64 = 1000000
+
+/// Whether an element of `items` equals `wanted`.
+priv fn holds(items: [Value], wanted: Value, mut left: u64) -> bool fails { Fault } {
+    // Comparing with one element never reads more than the wanted value's size.
+    let each = cost_of(wanted, left, std.u64.MAX)
+    if each > left / (items.len() + 1) { spend(mut left, std.u64.MAX)? }
+    spend(mut left, each * (items.len() + 1))?
+    for item in items { if item.equals(wanted) { break true } } else { false }
+}
+
+/// Whether every element of `wanted` is in `items`, comparing all pairs, or whether any is.
+priv fn overlap(items: [Value], wanted: [Value], all: bool, mut left: u64) -> bool fails { Fault } {
+    for w in wanted {
+        let found = holds(items, w, mut left)?
+        if found != all { return found }
+    }
+    all
+}
+
+priv fn sets_call(f: LibraryFn, args: [Value], mut left: u64) -> Value fails { Fault } {
+    if args.len() != 2 { fail no_overload(library_name(f), args) }
+    let .List(a) = args[0] else { fail no_overload(library_name(f), args) }
+    let .List(b) = args[1] else { fail no_overload(library_name(f), args) }
+    .Bool(match f {
+        .SetsContains => overlap(a, b, true, mut left)?
+        .SetsEquivalent => overlap(a, b, true, mut left)? && overlap(b, a, true, mut left)?
+        _ => overlap(b, a, false, mut left)?
+    })
+}
+
+priv fn list_call(f: LibraryFn, move args: Vec<Value>, mut left: u64) -> Value fails { Fault } {
+    let what = library_name(f)
+    if f is .Range {
+        if args.len() != 1 { fail no_overload(what, args) }
+        let .Int(n) = args[0] else { fail no_overload(what, args) }
+        if n < 0 || n > MAX_RANGE { fail Fault { kind: .InvalidArgument, detail: "lists.range: the size is out of range" } }
+        spend(mut left, n.to_u64())?
+        let out: Vec<Value> = []
+        for i in 0..n { out.push(.Int(i)) }
+        return .List(move out)
+    }
+    if args.len() == 0 || !(args[0] is .List(_)) { fail no_overload(what, args) }
+    match f {
+        .Slice => {
+            if args.len() != 3 { fail no_overload(what, args) }
+            let .List(items) = args[0] else { fail no_overload(what, args) }
+            let .Int(from) = args[1] else { fail no_overload(what, args) }
+            let .Int(to) = args[2] else { fail no_overload(what, args) }
+            if from < 0 || to < from || to > items.len().to_i64() {
+                fail Fault { kind: .IndexOutOfBounds, detail: "slice: the range is out of bounds" }
+            }
+            let out: Vec<Value> = []
+            for i in from.to_u64()..to.to_u64() {
+                spend(mut left, cost_of(items[i], left, std.u64.MAX))?
+                out.push(items[i].clone())
+            }
+            .List(move out)
+        }
+        .Flatten => {
+            let depth: i64 = 1
+            if args.len() == 2 && args[1] is .Int(n) { depth = n } else if args.len() != 1 { fail no_overload(what, args) }
+            if depth < 0 { fail Fault { kind: .InvalidArgument, detail: "flatten: the depth is negative" } }
+            let .List(items) = args.swap_remove(0) ?? .Null else { return .Null }
+            let out: Vec<Value> = []
+            flatten_into(mut out, move items, depth, mut left)?
+            .List(move out)
+        }
+        _ => {
+            if args.len() != 1 { fail no_overload(what, args) }
+            let .List(items) = args.pop() ?? .Null else { return .Null }
+            if f is .Distinct { return .List(distinct_items(move items, mut left)?) }
+            let pairs: Vec<MapEntry> = []
+            for item in move items { pairs.push(MapEntry { key: move item, value: .Null }) }
+            sort_pairs(mut pairs, what, mut left)?
+            let out: Vec<Value> = []
+            for pair in move pairs { out.push(pair.key) }
+            .List(move out)
+        }
+    }
+}
+
+/// Moves the elements of `items` to `out`, opening lists up to `depth` levels down. Values nest
+/// only so deep, which bounds the recursion.
+priv fn flatten_into(mut out: Vec<Value>, move items: Vec<Value>, depth: i64, mut left: u64) -> () fails { Fault } {
+    spend(mut left, 1 + items.len())?
+    for item in move items {
+        match move item {
+            .List(inner) if depth > 0 => flatten_into(mut out, move inner, depth - 1, mut left)?
+            other => out.push(move other)
+        }
+    }
+}
+
+/// Keeps the first of equal elements.
+priv fn distinct_items(move items: Vec<Value>, mut left: u64) -> Vec<Value> fails { Fault } {
+    let out: Vec<Value> = []
+    for item in move items {
+        if !holds(out, item, mut left)? { out.push(move item) }
+    }
+    out
+}
+
+/// Sorts by key and keeps the order of equal keys. The keys must be of one type that has an order, and
+/// none may be a NaN.
+priv fn sort_pairs(mut pairs: Vec<MapEntry>, what: str, mut left: u64) -> () fails { Fault } {
+    let size: u64 = 0
+    for pair in pairs {
+        let order = compare(pair.key, pair.key)
+        if order is .Unordered { fail Fault { kind: .InvalidArgument, detail: "$what can't place a NaN" } }
+        if !(order is .Ordered(_)) || type_name(pair.key) != type_name(pairs[0].key) {
+            fail no_overload("$what element", [type_only(pairs[0].key), type_only(pair.key)])
+        }
+        size += cost_of(pair.key, std.u64.MAX, 0)
+    }
+    // Each round of merging reads every key once.
+    let rounds: u64 = 1
+    while (pairs.len() >> rounds) > 0 { rounds += 1 }
+    spend(mut left, size * rounds)?
+    pairs.sort_by { (a: MapEntry, b: MapEntry) -> Ordering =>
+        if compare(a.key, b.key) is .Ordered(o) { o } else { .Equal }
+    }
+}

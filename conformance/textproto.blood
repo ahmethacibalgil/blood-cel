@@ -1,0 +1,189 @@
+/// A reader for the protobuf text format, enough for the conformance files. It has no schema: a
+/// field keeps its name and a message keeps its fields in order.
+namespace conformance
+
+/// Text that isn't in the format, and the byte offset where that shows.
+@derive(Copy, Eq, Show)
+priv struct Malformed { at: u64 }
+
+@derive(Eq, Show)
+priv enum Proto {
+    /// The bytes of one or more adjacent quoted strings.
+    Text(Vec<u8>)
+    /// A number, a boolean or an enum name, as written.
+    Word(str)
+    Message(Vec<Field>)
+}
+
+@derive(Eq, Show)
+priv struct Field { name: str, value: Proto }
+
+priv struct Reader { src: str, at: u64 }
+
+priv fn parse_textproto(src: str) -> Vec<Field> fails { Malformed } {
+    let r = Reader { src: src.clone(), at: 0 }
+    let fields = read_fields(mut r, 0)?
+    if r.at != r.src.len() { fail Malformed { at: r.at } }
+    fields
+}
+
+/// The current byte after blanks and comments, or 0 at the end.
+priv fn look(mut r: Reader) -> u8 {
+    while r.at < r.src.len() {
+        let b = r.src.byte(r.at)
+        if b == '#' {
+            while r.at < r.src.len() && r.src.byte(r.at) != '\n' { r.at += 1 }
+        } else if b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == ',' || b == ';' {
+            r.at += 1
+        } else {
+            return b
+        }
+    }
+    0
+}
+
+priv fn read_fields(mut r: Reader, depth: u64) -> Vec<Field> fails { Malformed } {
+    if depth > 100 { fail Malformed { at: r.at } }
+    let fields: Vec<Field> = []
+    while true {
+        let b = look(mut r)
+        if b == 0 || b == '}' || b == '>' { break }
+        let name = if b == '[' { read_extension_name(mut r)? } else { read_word(mut r)? }
+        let colon = look(mut r) == ':'
+        if colon { r.at += 1 }
+        let c = look(mut r)
+        if c == '[' {
+            r.at += 1
+            while look(mut r) != ']' {
+                let value = read_value(mut r, depth)?
+                fields.push(Field { name: name.clone(), value: move value })
+            }
+            r.at += 1
+        } else {
+            if !colon && c != '{' && c != '<' { fail Malformed { at: r.at } }
+            let value = read_value(mut r, depth)?
+            fields.push(Field { name: move name, value: move value })
+        }
+    }
+    fields
+}
+
+priv fn read_extension_name(mut r: Reader) -> str fails { Malformed } {
+    let from = r.at + 1
+    while r.at < r.src.len() && r.src.byte(r.at) != ']' { r.at += 1 }
+    if r.at == r.src.len() { fail Malformed { at: from } }
+    r.at += 1
+    r.src[from..r.at - 1].clone()
+}
+
+priv fn read_word(mut r: Reader) -> str fails { Malformed } {
+    let from = r.at
+    while r.at < r.src.len() {
+        let b = r.src.byte(r.at)
+        let word = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+            || b == '_' || b == '-' || b == '+' || b == '.'
+        if !word { break }
+        r.at += 1
+    }
+    if r.at == from { fail Malformed { at: from } }
+    r.src[from..r.at].clone()
+}
+
+priv fn read_value(mut r: Reader, depth: u64) -> Proto fails { Malformed } {
+    let b = look(mut r)
+    if b == '{' || b == '<' {
+        r.at += 1
+        let fields = read_fields(mut r, depth + 1)?
+        if look(mut r) != (if b == '{' { '}' } else { '>' }) { fail Malformed { at: r.at } }
+        r.at += 1
+        return .Message(move fields)
+    }
+    if b == '"' || b == '\'' {
+        let out = std.bytes.Bytes.new()
+        while true {
+            let quote = look(mut r)
+            if quote != '"' && quote != '\'' { break }
+            r.at += 1
+            read_quoted(mut r, quote, mut out)?
+        }
+        return .Text(std.bytes.Bytes.into_vec(move out))
+    }
+    .Word(read_word(mut r)?)
+}
+
+priv fn next_byte(mut r: Reader) -> u8 fails { Malformed } {
+    if r.at >= r.src.len() { fail Malformed { at: r.at } }
+    r.at += 1
+    r.src.byte(r.at - 1)
+}
+
+priv fn read_quoted(mut r: Reader, quote: u8, mut out: std.bytes.Bytes) -> () fails { Malformed } {
+    while true {
+        let b = next_byte(mut r)?
+        if b == quote { return }
+        if b != '\\' {
+            out.push_byte(b)
+            continue
+        }
+        let c = next_byte(mut r)?
+        match c {
+            'a' => out.push_byte(7)
+            'b' => out.push_byte(8)
+            'f' => out.push_byte(12)
+            'n' => out.push_byte(10)
+            'r' => out.push_byte(13)
+            't' => out.push_byte(9)
+            'v' => out.push_byte(11)
+            '\\' | '\'' | '"' | '?' => out.push_byte(c)
+            'x' | 'X' => out.push_byte(read_digits(mut r, 16, 2)?.to_u8())
+            'u' => out.push_str(std.text.from_scalar(read_digits(mut r, 16, 4)?))
+            'U' => out.push_str(std.text.from_scalar(read_digits(mut r, 16, 8)?))
+            _ => {
+                r.at -= 1
+                out.push_byte(read_digits(mut r, 8, 3)?.to_u8())
+            }
+        }
+    }
+}
+
+/// One to `max` digits in `base`.
+priv fn read_digits(mut r: Reader, base: u32, max: u64) -> u32 fails { Malformed } {
+    let value: u32 = 0
+    let n: u64 = 0
+    while n < max && r.at < r.src.len() {
+        let b = r.src.byte(r.at)
+        let digit: u32 = if b >= '0' && b <= '9' { (b - '0').to_u32() }
+            else if b >= 'a' && b <= 'f' { (b - 'a').to_u32() + 10 }
+            else if b >= 'A' && b <= 'F' { (b - 'A').to_u32() + 10 }
+            else { 99 }
+        if digit >= base { break }
+        value = value * base + digit
+        r.at += 1
+        n += 1
+    }
+    if n == 0 { fail Malformed { at: r.at } }
+    value
+}
+
+/// The first field called `name`.
+priv fn find_field(fields: [Field], name: str) -> Option<view Proto> {
+    for i in 0..fields.len() { if fields[i].name == name { return .Some(fields[i].value) } }
+    .None
+}
+
+priv fn as_fields(p: Proto) -> Vec<Field> { match p { .Message(f) => f.clone(), _ => [] } }
+
+/// The text of a string field, or `""` when it's missing.
+priv fn text_field(fields: [Field], name: str) -> str {
+    match find_field(fields, name) {
+        .Some(.Text(b)) => b.to_str() ?? "<not UTF-8>"
+        .Some(.Word(w)) => w.clone()
+        _ => ""
+    }
+}
+
+priv fn message_field(fields: [Field], name: str) -> Vec<Field> {
+    match find_field(fields, name) { .Some(p) => as_fields(p), .None => [] }
+}
+
+priv fn has_field(fields: [Field], name: str) -> bool { find_field(fields, name) is .Some(_) }

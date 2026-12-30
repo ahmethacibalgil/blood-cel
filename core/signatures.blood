@@ -1,0 +1,190 @@
+/// The signatures of the standard operators and functions and of the libraries, for the checker.
+namespace cel
+
+/// A type in a signature. `A` and `B` are its type parameters.
+@derive(Copy, Eq, Show)
+priv enum Term {
+    A, B
+    Dyn, Bool, Int, Uint, Double, String, Bytes, Timestamp, Duration, Ip, Cidr
+    ListA, ListDyn, ListBool, ListInt, ListUint, ListDouble, ListString, ListBytes, ListTimestamp, ListDuration
+    /// `list(list(A))` and `list(optional_type(A))`.
+    ListListA, ListOptionalA
+    /// `map(A, B)`.
+    MapAB
+    OptionalA, OptionalB, OptionalString
+    /// `optional_type(list(A))` and `optional_type(map(A, B))`.
+    OptionalListA, OptionalMapAB
+    /// `type(A)`.
+    TypeA
+}
+
+@derive(Copy, Eq, Show)
+priv struct Overload {
+    /// How many of `parameters` there are.
+    count: u64
+    parameters: (Term, Term, Term, Term)
+    result: Term
+}
+
+priv fn none_to(result: Term) -> Overload { Overload { count: 0, parameters: (.Dyn, .Dyn, .Dyn, .Dyn), result } }
+
+priv fn one(a: Term, result: Term) -> Overload { Overload { count: 1, parameters: (a, .Dyn, .Dyn, .Dyn), result } }
+
+priv fn two(a: Term, b: Term, result: Term) -> Overload { Overload { count: 2, parameters: (a, b, .Dyn, .Dyn), result } }
+
+priv fn three(a: Term, b: Term, c: Term, result: Term) -> Overload {
+    Overload { count: 3, parameters: (a, b, c, .Dyn), result }
+}
+
+priv fn four(a: Term, b: Term, c: Term, d: Term, result: Term) -> Overload {
+    Overload { count: 4, parameters: (a, b, c, d), result }
+}
+
+priv fn term_at(o: Overload, i: u64) -> Term {
+    match i { 0 => o.parameters.0, 1 => o.parameters.1, 2 => o.parameters.2, _ => o.parameters.3 }
+}
+
+/// Syntax that is typed like a function.
+priv fn conditional_overloads() -> Vec<Overload> { [three(.Bool, .A, .A, .A)] }
+
+priv fn negate_overloads() -> Vec<Overload> { [one(.Double, .Double), one(.Int, .Int)] }
+
+priv fn in_overloads() -> Vec<Overload> { [two(.A, .ListA, .Bool), two(.A, .MapAB, .Bool)] }
+
+priv fn index_overloads(optional: bool) -> Vec<Overload> {
+    let (element, entry): (Term, Term) = if optional { (.OptionalA, .OptionalB) } else { (.A, .B) }
+    [
+        two(.ListA, .Int, element), two(.MapAB, .A, entry),
+        two(.OptionalListA, .Int, .OptionalA), two(.OptionalMapAB, .A, .OptionalB),
+    ]
+}
+
+/// The list and the list of keys for `sortBy`.
+priv fn sort_by_overloads() -> Vec<Overload> {
+    [two(.ListA, k, .ListA) for k in sortable_lists()]
+}
+
+/// Lists whose elements have an order.
+priv fn sortable_lists() -> Vec<Term> {
+    [.ListInt, .ListUint, .ListDouble, .ListBool, .ListDuration, .ListTimestamp, .ListString, .ListBytes]
+}
+
+/// The overloads of `f` in cel-go's order, which matters when an empty list fits several. The
+/// caller's own functions have theirs elsewhere.
+priv fn overloads_of(f: Builtin) -> Vec<Overload> {
+    match f {
+        .Add => [
+            two(.Bytes, .Bytes, .Bytes), two(.Double, .Double, .Double), two(.Duration, .Duration, .Duration),
+            two(.Duration, .Timestamp, .Timestamp), two(.Timestamp, .Duration, .Timestamp), two(.Int, .Int, .Int),
+            two(.ListA, .ListA, .ListA), two(.String, .String, .String), two(.Uint, .Uint, .Uint),
+        ]
+        .Subtract => [
+            two(.Double, .Double, .Double), two(.Duration, .Duration, .Duration), two(.Int, .Int, .Int),
+            two(.Timestamp, .Duration, .Timestamp), two(.Timestamp, .Timestamp, .Duration), two(.Uint, .Uint, .Uint),
+        ]
+        .Multiply | .Divide => [two(.Double, .Double, .Double), two(.Int, .Int, .Int), two(.Uint, .Uint, .Uint)]
+        .Remainder => [two(.Int, .Int, .Int), two(.Uint, .Uint, .Uint)]
+        .Equal | .NotEqual => [two(.A, .A, .Bool)]
+        .Less | .LessEqual | .Greater | .GreaterEqual => [
+            two(.Bool, .Bool, .Bool), two(.Int, .Int, .Bool), two(.Uint, .Uint, .Bool), two(.Double, .Double, .Bool),
+            two(.String, .String, .Bool), two(.Bytes, .Bytes, .Bool), two(.Timestamp, .Timestamp, .Bool),
+            two(.Duration, .Duration, .Bool),
+        ]
+        .Size => [one(.Bytes, .Int), one(.ListA, .Int), one(.MapAB, .Int), one(.String, .Int)]
+        .Contains | .StartsWith | .EndsWith | .Matches => [two(.String, .String, .Bool)]
+        .ToBool => [one(.Bool, .Bool), one(.String, .Bool)]
+        .ToBytes => [one(.Bytes, .Bytes), one(.String, .Bytes)]
+        .ToDouble => [one(t, .Double) for t in numeric_or_text()]
+        .ToDuration => [one(.Duration, .Duration), one(.String, .Duration)]
+        .ToDyn => [one(.A, .Dyn)]
+        .ToInt => [
+            one(.Int, .Int), one(.Double, .Int), one(.String, .Int), one(.Timestamp, .Int), one(.Uint, .Int),
+        ]
+        .ToString => [
+            one(.String, .String), one(.Bool, .String), one(.Bytes, .String), one(.Double, .String), one(.Duration, .String),
+            one(.Int, .String), one(.Timestamp, .String), one(.Uint, .String), one(.Cidr, .String), one(.Ip, .String),
+        ]
+        .ToTimestamp => [one(.Timestamp, .Timestamp), one(.Int, .Timestamp), one(.String, .Timestamp)]
+        .ToType => [one(.A, .TypeA)]
+        .ToUint => [one(t, .Uint) for t in numeric_or_text()]
+        .Time(field) => match field {
+            .Hours | .Minutes | .Seconds | .Milliseconds =>
+                [one(.Timestamp, .Int), two(.Timestamp, .String, .Int), one(.Duration, .Int)]
+            .FullYear | .Month | .DayOfYear | .DayOfMonth | .Date | .DayOfWeek =>
+                [one(.Timestamp, .Int), two(.Timestamp, .String, .Int)]
+        }
+        .Library(g) => library_overloads(g)
+        .Reverse { strings, lists } => {
+            let out: Vec<Overload> = []
+            if strings { out.push(one(.String, .String)) }
+            if lists { out.push(one(.ListA, .ListA)) }
+            out
+        }
+        .Custom(_) => []
+    }
+}
+
+priv fn numeric_or_text() -> Vec<Term> { [.Double, .Int, .String, .Uint] }
+
+/// `math.least` and `math.greatest` with one or two arguments. With more, the checker makes them a
+/// list.
+priv fn extreme_overloads() -> Vec<Overload> {
+    [
+        one(.Double, .Double), one(.Int, .Int), one(.Uint, .Uint),
+        two(.Double, .Double, .Double), two(.Int, .Int, .Int), two(.Uint, .Uint, .Uint),
+        two(.Int, .Uint, .Dyn), two(.Int, .Double, .Dyn), two(.Double, .Int, .Dyn),
+        two(.Double, .Uint, .Dyn), two(.Uint, .Int, .Dyn), two(.Uint, .Double, .Dyn),
+        one(.ListDouble, .Double), one(.ListInt, .Int), one(.ListUint, .Uint),
+    ]
+}
+
+priv fn library_overloads(f: LibraryFn) -> Vec<Overload> {
+    match f {
+        .CharAt => [two(.String, .Int, .String)]
+        .IndexOf | .LastIndexOf => [two(.String, .String, .Int), three(.String, .String, .Int, .Int)]
+        .Join => [one(.ListString, .String), two(.ListString, .String, .String)]
+        .LowerAscii | .UpperAscii | .Quote | .Trim => [one(.String, .String)]
+        .Replace => [three(.String, .String, .String, .String), four(.String, .String, .String, .Int, .String)]
+        .Split => [two(.String, .String, .ListString), three(.String, .String, .Int, .ListString)]
+        .Substring => [two(.String, .Int, .String), three(.String, .Int, .Int, .String)]
+        .Format => [two(.String, .ListDyn, .String)]
+        .Least | .Greatest => extreme_overloads()
+        .Ceil | .Floor | .Round | .Trunc => [one(.Double, .Double)]
+        .Abs | .Sign => [one(.Double, .Double), one(.Int, .Int), one(.Uint, .Uint)]
+        .Sqrt => [one(.Double, .Double), one(.Int, .Double), one(.Uint, .Double)]
+        .IsNaN | .IsInf | .IsFinite => [one(.Double, .Bool)]
+        .BitAnd | .BitOr | .BitXor => [two(.Int, .Int, .Int), two(.Uint, .Uint, .Uint)]
+        .BitNot => [one(.Int, .Int), one(.Uint, .Uint)]
+        .ShiftLeft | .ShiftRight => [two(.Int, .Int, .Int), two(.Uint, .Int, .Uint)]
+        .SetsContains | .SetsEquivalent | .SetsIntersects => [two(.ListA, .ListA, .Bool)]
+        .Range => [one(.Int, .ListInt)]
+        .Slice => [three(.ListA, .Int, .Int, .ListA)]
+        .Flatten => [one(.ListListA, .ListA), two(.ListDyn, .Int, .ListDyn)]
+        .Sort => [one(t, t) for t in sortable_lists()]
+        .Distinct => [one(.ListA, .ListA)]
+        .OptionalOf | .OfNonZeroValue => [one(.A, .OptionalA)]
+        .OptionalNone => [none_to(.OptionalA)]
+        .Unwrap => [one(.ListOptionalA, .ListA)]
+        .HasValue => [one(.OptionalA, .Bool), two(.OptionalA, .A, .Bool)]
+        .GetValue => [one(.OptionalA, .A)]
+        .Or => [two(.OptionalA, .OptionalA, .OptionalA)]
+        .OrValue => [two(.OptionalA, .A, .A)]
+        .First | .Last => [one(.ListA, .OptionalA)]
+        .RegexExtract => [two(.String, .String, .OptionalString)]
+        .RegexExtractAll => [two(.String, .String, .ListString)]
+        .RegexReplace => [three(.String, .String, .String, .String), four(.String, .String, .String, .Int, .String)]
+        .Ip => [one(.String, .Ip)]
+        .Cidr => [one(.String, .Cidr)]
+        .IsIp | .IsCidr | .IsCanonical => [one(.String, .Bool)]
+        .ContainsIp => [two(.Cidr, .Ip, .Bool), two(.Cidr, .String, .Bool)]
+        .ContainsCidr => [two(.Cidr, .Cidr, .Bool), two(.Cidr, .String, .Bool)]
+        .IpOf => [one(.Cidr, .Ip)]
+        .Masked => [one(.Cidr, .Cidr)]
+        .PrefixLength => [one(.Cidr, .Int)]
+        .IsMask => [one(.Cidr, .Bool)]
+        .Family => [one(.Ip, .Int)]
+        .IsUnspecified | .IsLoopback | .IsGlobalUnicast | .IsLinkLocalMulticast | .IsLinkLocalUnicast => [one(.Ip, .Bool)]
+        .Base64Encode => [one(.Bytes, .String)]
+        .Base64Decode => [one(.String, .Bytes)]
+    }
+}

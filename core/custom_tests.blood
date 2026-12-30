@@ -1,0 +1,97 @@
+/// Tests for functions that the caller adds.
+namespace cel
+
+priv fn triple(args: [Value]) -> Result<Value, Error> {
+    if args[0] is .Int(n) && n < 1000 { return .Ok(.Int(3 * n)) }
+    .Err(Error.new(.Overflow, "too large to triple"))
+}
+
+priv fn shout(args: [Value]) -> Result<Value, Error> {
+    if args[0] is .String(s) { .Ok(.String("$s!")) } else { .Ok(.Null) }
+}
+
+priv fn stop(_args: [Value]) -> Result<Value, Error> { .Err(Error.new(.CostExceeded, "stop")) }
+
+priv fn count_args(args: [Value]) -> Result<Value, Error> { .Ok(.Int(args.len().to_i64())) }
+
+priv fn deep(_args: [Value]) -> Result<Value, Error> {
+    let v: Value = .Null
+    for _i in 0..200 { v = .List([move v]) }
+    .Ok(move v)
+}
+
+priv fn large(_args: [Value]) -> Result<Value, Error> { .Ok(.String(repeat("a", 1600))) }
+
+priv fn sample_functions() -> Vec<Function> {
+    [
+        Function { name: "triple", parameters: [.Int], result: .Int, run: triple },
+        Function { name: "triple", parameters: [.String], result: .String, run: shout },
+        Function { name: "a.b.shout", parameters: [.String], result: .String, run: shout },
+        Function { name: "shout", style: .Method, parameters: [.String], result: .String, run: shout },
+        Function { name: "bad", parameters: [.Any], result: .String, run: shout },
+        Function { name: "stop", parameters: [], result: .Any, run: stop },
+        Function { name: "now", parameters: [], result: .Int, run: count_args },
+        Function { name: "deep", parameters: [], result: .Any, run: deep },
+        Function { name: "large", parameters: [], result: .Any, run: large },
+        Function { name: "costly", parameters: [.Any], result: .Int, cost: 500, run: count_args },
+        Function { name: "greedy", parameters: [], result: .Int, cost: std.u64.MAX, run: count_args },
+    ]
+}
+
+priv fn run_custom(source: str, limits: Limits) -> str {
+    try {
+        let p = compile_with(source, Options { functions: sample_functions(), libraries: [.Strings] })?
+        show(p.eval_with(sample_env()?, limits)?)
+    } catch { e => e.message() }
+}
+
+test "functions of the caller's own" {
+    let wrong = ""
+    for c in [
+        ("triple(2) + [1, 2].map(x, triple(x))[1]", "12"), ("triple('a')", "'a!'"), ("a.b.shout('x').shout()", "'x!!'"),
+        ("triple(1000)", "1:1: too large to triple"), ("triple(1000) == 1 || true", "true"), ("stop() || true", "1:1: stop"),
+        ("1 + triple(1.0)", "1:5: no such overload: triple(double)"), ("triple()", "1:1: no such overload: triple()"),
+        ("bad(1)", "1:1: 'bad' returned null_type, not its declared type"), ("bad('a')", "'a!'"),
+        ("deep()", "1:1: the result of 'deep' nests too deeply"), ("greedy()", "1:1: evaluation cost limit exceeded"),
+        ("a.shout('x')", "1:1: undeclared reference to 'a'"), ("triple(2).triple()", "1:11: unknown function: triple"),
+        ("[1].map(a, a.b.shout('x'))", "1:14: cannot select 'b' from int"), ("shout('a')", "1:1: unknown function: shout"),
+        ("now() + size(' a '.trim())", "1"),
+    ] {
+        let got = run_custom(c.0, Limits {})
+        if got != c.1 { wrong = "${c.0} gave $got, not ${c.1}" }
+    }
+    assert wrong == ""
+}
+
+test "functions of the caller's own are charged" {
+    // A small budget stops the call whatever the function itself declares.
+    assert run_custom("costly(1)", Limits { max_cost: 400 }) == "1:1: evaluation cost limit exceeded"
+    assert run_custom("costly(1)", Limits { max_cost: 600 }) == "1"
+    assert run_custom("large()", Limits { max_cost: 90 }) == "1:1: evaluation cost limit exceeded"
+    assert run_custom("costly('${repeat("a", 3200)}')", Limits { max_cost: 800 }) == "1:1: evaluation cost limit exceeded"
+    assert run_custom("[1,2,3,4].all(x, [1,2,3,4].all(y, [1,2,3,4].all(z, costly(1) == 1)))", Limits { max_cost: 20000 }) == "1:52: evaluation cost limit exceeded"
+}
+
+priv fn refusal(name: str, style: Style, parameters: Vec<ValueType>, copies: u64) -> str {
+    let functions: Vec<Function> = []
+    for _i in 0..copies { functions.push(Function { name: name.clone(), style, parameters: parameters.clone(), result: .Any, run: count_args }) }
+    try {
+        let _ = compile_with("1", Options { functions, libraries: [.Strings, .Lists] })?
+        "ok"
+    } catch { e => "${e.kind}" }
+}
+
+test "function names that would change the language are refused" {
+    for name in ["size", "int", "has", "strings.quote", "lists.range", "", "a b", "a..b", ".a", "if", "in", "a.true", "for.x", "a.b.c.d.e.f.g.h.i.j", "é", "shop.filter", "a.b.map", "a.sortBy"] {
+        assert "$name ${refusal(name, .Global, [.Any], 1)}" == "$name Kind.InvalidName"
+    }
+    for name in ["size", "matches", "trim", "map", "all", "sortBy", "a.b", "getDate"] {
+        assert "$name ${refusal(name, .Method, [.Any], 1)}" == "$name Kind.InvalidName"
+    }
+    assert refusal("f", .Global, [.Any], 2) == "Kind.InvalidName"
+    assert refusal("f", .Method, [], 1) == "Kind.InvalidArgument"
+    assert refusal("math.abs", .Global, [.Any], 1) == "ok"
+    // Only a macro with these libraries on.
+    assert refusal("shop.optMap", .Global, [.Any], 1) == "ok"
+    assert refusal("a.b.c.d.e.f.g.h.i", .Global, [.Any], 1) == "ok"
+}

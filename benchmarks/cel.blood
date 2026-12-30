@@ -1,0 +1,78 @@
+/// What compiling and evaluating cost. A benchmark returns 0 if what it runs doesn't give the
+/// expected result, and the checksum in the report shows it.
+namespace benchmarks
+
+const ACCESS_RULE: str = "request.action == 'read' && 'staff' in request.user.roles && request.time.getHours() < 12 && resource.owner != request.user.id"
+
+fn access_env() -> cel.Env fails { cel.Error } {
+    let env = cel.Env.new()
+    env.bind("request", cel.Value.object([
+        ("action", .String("read")),
+        ("time", .Timestamp(cel.Timestamp.parse("2026-01-05T10:30:00Z")?)),
+        ("user", cel.Value.object([("id", .String("bob")), ("roles", .List([.String("guest"), .String("staff")]))])?),
+    ])?)?
+    env.bind("resource", cel.Value.object([("owner", .String("ada"))])?)?
+    env
+}
+
+/// Parsing one access rule.
+pub fn bench_compile_access_rule(mut b: std.perf.Bencher) -> u64 {
+    let good: u64 = 0
+    while b.step() {
+        if (try cel.compile(ACCESS_RULE)) is .Ok(_) { good += 1 }
+    }
+    good
+}
+
+/// Parsing the access rule and checking its types.
+pub fn bench_check_access_rule(mut b: std.perf.Bencher) -> u64 {
+    let good: u64 = 0
+    let declared = try {
+        let d = cel.Declarations.new()
+        d.declare("request.action", .String)?
+        d.declare("request.time", .Timestamp)?
+        d.declare("request.user.id", .String)?
+        d.declare("request.user.roles", cel.Type.list(.String))?
+        d.declare("resource.owner", .String)?
+        move d
+    } catch { cel.Error { .. } => return 0 }
+    let options = cel.Options { declarations: .Some(move declared) }
+    while b.step() {
+        if (try cel.compile_with(ACCESS_RULE, options)) is .Ok(p) && p.result_type() is .Some(.Bool) { good += 1 }
+    }
+    good
+}
+
+/// Evaluating the access rule, compiled once, to `true`.
+pub fn bench_evaluate_access_rule(mut b: std.perf.Bencher) -> u64 {
+    let good: u64 = 0
+    let ready = try { (cel.compile(ACCESS_RULE)?, access_env()?) } catch { cel.Error { .. } => return 0 }
+    while b.step() {
+        if (try ready.0.eval_bool(ready.1)) is .Ok(true) { good += 1 }
+    }
+    good
+}
+
+fn run_to_the_limit(source: str, mut b: std.perf.Bencher) -> u64 {
+    let stopped: u64 = 0
+    let options = cel.Options { libraries: [.Lists, .Regex] }
+    let program = try cel.compile_with(source, options)
+    let .Ok(p) = program else { return 0 }
+    let env = cel.Env.new()
+    while b.step() {
+        if (try p.eval(env)) is .Err(e) && e.kind is .CostExceeded { stopped += 1 }
+    }
+    stopped
+}
+
+/// Nested macros that run until the default `max_cost` stops them.
+pub fn bench_hostile_macros(mut b: std.perf.Bencher) -> u64 {
+    run_to_the_limit("lists.range(1000).all(x, lists.range(1000).all(y, lists.range(1000).all(z, x + y + z >= 0)))", mut b)
+}
+
+/// Patterns that are slow to compile, until the default `max_cost` stops them.
+pub fn bench_hostile_patterns(mut b: std.perf.Bencher) -> u64 {
+    let pattern = "(?i)"
+    for _i in 0..1000 { pattern.push("é") }
+    run_to_the_limit("lists.range(1000).all(x, 'a'.matches('$pattern') || true)", mut b)
+}

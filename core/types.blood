@@ -1,0 +1,193 @@
+/// The types that the checker works with, and the declarations it needs.
+namespace cel
+
+/// A static type, finer than the type a value has when it runs: `list(int)` rather than `list`.
+///
+/// `text` gives it in CEL's notation.
+@derive(Eq, Show)
+pub enum Type {
+    /// Any type. What has it is only checked when it is evaluated.
+    Dyn
+    Null
+    Bool
+    Int
+    Uint
+    Double
+    String
+    Bytes
+    Timestamp
+    Duration
+    /// From the `Network` library, as is `Cidr`.
+    Ip
+    Cidr
+    /// `Type.list(element)` makes one.
+    List(Box<Type>)
+    /// `Type.map(key, value)` makes one. A key is a bool, int, uint or string, or `Dyn`.
+    Map(Box<Type>, Box<Type>)
+    /// `Type.optional(held)` makes one.
+    Optional(Box<Type>)
+    /// The type of a type: `int` has the type `type(int)`. `Type.type_of(named)` makes one.
+    TypeOf(Box<Type>)
+    /// A type of your own, for a `Signature`. The checker only knows that types with other names or
+    /// parameters are different.
+    Named { name: str, parameters: Vec<Type> }
+    /// In a `Signature`, stands for the same type wherever it appears in it.
+    Parameter(str)
+}
+
+/// `list(element)`.
+pub fn Type.list(move element: Type) -> Type { .List(Box.new(move element)) }
+
+/// `map(key, value)`.
+pub fn Type.map(move key: Type, move value: Type) -> Type { .Map(Box.new(move key), Box.new(move value)) }
+
+/// `optional_type(held)`.
+pub fn Type.optional(move held: Type) -> Type { .Optional(Box.new(move held)) }
+
+/// `type(named)`.
+pub fn Type.type_of(move named: Type) -> Type { .TypeOf(Box.new(move named)) }
+
+/// The type in CEL's notation, such as `map(string, list(int))`.
+pub fn Type.text(t: Type) -> str {
+    match t {
+        .Dyn => "dyn"
+        .Null => "null_type"
+        .Bool => "bool"
+        .Int => "int"
+        .Uint => "uint"
+        .Double => "double"
+        .String => "string"
+        .Bytes => "bytes"
+        .Timestamp => "google.protobuf.Timestamp"
+        .Duration => "google.protobuf.Duration"
+        .Ip => "net.IP"
+        .Cidr => "net.CIDR"
+        .List(element) => "list(${element.view().text()})"
+        .Map(key, value) => "map(${key.view().text()}, ${value.view().text()})"
+        .Optional(held) => "optional_type(${held.view().text()})"
+        .TypeOf(named) => "type(${named.view().text()})"
+        .Named { name, parameters } => {
+            if parameters.len() == 0 { return name.clone() }
+            let parts: Vec<str> = [p.text() for p in parameters]
+            "$name(${std.text.join(parts, ", ")})"
+        }
+        .Parameter(name) => name.clone()
+    }
+}
+
+/// The types of a function of your own in more detail than `ValueType` has, for `Function.signature`:
+/// `list(T) -> T`, for example.
+@derive(Eq, Show)
+pub struct Signature {
+    pub parameters: Vec<Type>
+    pub result: Type
+}
+
+/// What the checker may assume: the variables with their types, and the container.
+///
+/// Give it to `compile_with` as `Options.declarations`, which turns the checker on.
+pub struct Declarations {
+    /// Sorted by name.
+    priv variables: Vec<Entry<Type>>
+    priv prefixes: Vec<str>
+    /// The length of the longest name declared so far.
+    priv longest: u64
+}
+
+/// No variables, and the root container.
+pub fn Declarations.new() -> Declarations { Declarations { variables: [], prefixes: [], longest: 0 } }
+
+/// Declares that `name` is bound to a value of type `t`, replacing an earlier declaration. `name` is
+/// an identifier or a dotted path. Fails with `InvalidName`, or with `InvalidArgument` for a type
+/// that no value has.
+pub fn Declarations.declare(mut d: Declarations, name: str, move t: Type) -> () fails { Error } {
+    if !is_path(name) { fail Error.new(.InvalidName, "not an identifier or a dotted path of identifiers") }
+    check_type(t, false, 0)?
+    d.longest = std.num.max(d.longest, name.len())
+    insert_named(mut d.variables, name, move t)
+}
+
+/// Resolves the names of variables, types and functions inside `container` first, as
+/// `Env.set_container` does without the checker. An empty `container` clears it.
+pub fn Declarations.set_container(mut d: Declarations, container: str) -> () fails { Error } {
+    d.prefixes = container_prefixes(container)?
+}
+
+/// Refuses types that make no sense: too deep, with a map key that can't be one, or with a type
+/// parameter outside a signature.
+priv fn check_type(t: Type, in_signature: bool, depth: u64) -> () fails { Error } {
+    if depth >= MAX_VALUE_DEPTH { fail Error.new(.ValueTooDeep, "a declared type nests too deeply") }
+    match t {
+        .List(inner) | .Optional(inner) | .TypeOf(inner) => check_type(inner.view(), in_signature, depth + 1)?
+        .Map(key, value) => {
+            if !(key.view() is .Bool | .Int | .Uint | .String | .Dyn | .Parameter(_)) {
+                fail Error.new(.InvalidArgument, "${key.view().text()} can't be the type of a map key")
+            }
+            check_type(key.view(), in_signature, depth + 1)?
+            check_type(value.view(), in_signature, depth + 1)?
+        }
+        .Named { name, parameters } => {
+            if !is_path(name) { fail Error.new(.InvalidName, "'$name' can't be the name of a type") }
+            for p in parameters { check_type(p, in_signature, depth + 1)? }
+        }
+        .Parameter(name) => {
+            if !in_signature { fail Error.new(.InvalidArgument, "type parameter '$name' outside a signature") }
+        }
+        _ => ()
+    }
+}
+
+/// What is left of a type when the expression runs: `List` for every `list(...)`, and `Any` for dyn, for
+/// types of your own and for type parameters. A `Function` needs these next to its `Signature`.
+pub fn Type.value_type(t: Type) -> ValueType {
+    match t {
+        .Null => .Null
+        .Bool => .Bool
+        .Int => .Int
+        .Uint => .Uint
+        .Double => .Double
+        .String => .String
+        .Bytes => .Bytes
+        .Timestamp => .Timestamp
+        .Duration => .Duration
+        .Ip => .Ip
+        .Cidr => .Cidr
+        .List(_) => .List
+        .Map(_, _) => .Map
+        .Optional(_) => .Optional
+        .TypeOf(_) => .Type
+        .Dyn | .Named { .. } | .Parameter(_) => .Any
+    }
+}
+
+/// The most general type whose values show as `v` when they run.
+priv fn loosest_type(v: ValueType) -> Type {
+    match v {
+        .Any => .Dyn
+        .Null => .Null
+        .Bool => .Bool
+        .Int => .Int
+        .Uint => .Uint
+        .Double => .Double
+        .String => .String
+        .Bytes => .Bytes
+        .Timestamp => .Timestamp
+        .Duration => .Duration
+        .Ip => .Ip
+        .Cidr => .Cidr
+        .List => Type.list(.Dyn)
+        .Map => Type.map(.Dyn, .Dyn)
+        .Optional => Type.optional(.Dyn)
+        .Type => Type.type_of(.Dyn)
+    }
+}
+
+/// Refuses a signature that says something else than the function's `parameters` and `result`, which
+/// are what is checked when the function is called.
+priv fn check_signature(f: Function, s: Signature) -> () fails { Error } {
+    let agrees = s.parameters.len() == f.parameters.len() && s.result.value_type() == f.result
+    if agrees { agrees = for i in 0..s.parameters.len() { if s.parameters[i].value_type() != f.parameters[i] { break false } } else { true } }
+    if !agrees { fail Error.new(.InvalidArgument, "the signature of '${f.name}' doesn't match its parameters and result") }
+    for t in s.parameters { check_type(t, true, 0)? }
+    check_type(s.result, true, 0)?
+}
