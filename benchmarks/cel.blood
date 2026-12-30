@@ -76,3 +76,45 @@ pub fn bench_hostile_patterns(mut b: std.perf.Bencher) -> u64 {
     for _i in 0..1000 { pattern.push("é") }
     run_to_the_limit("lists.range(1000).all(x, 'a'.matches('$pattern') || true)", mut b)
 }
+
+fn run_ready(source: str, wanted: bool, env: cel.Env, mut b: std.perf.Bencher) -> u64 {
+    let good: u64 = 0
+    let program = try cel.compile(source)
+    let .Ok(p) = program else { return 0 }
+    while b.step() { if (try p.eval_bool(env)) is .Ok(said) && said == wanted { good += 1 } }
+    good
+}
+
+fn numbers_env() -> cel.Env fails { cel.Error } {
+    let env = cel.Env.new()
+    env.bind("x", .Int(41))?
+    env.bind("numbers", .List([.Int(i) for i in 0..1000i64]))?
+    let mail = ""
+    for _i in 0..250 { mail.push("ab.") }
+    env.bind("mail", .String("${mail}c@example.com"))?
+    env
+}
+
+/// `x + 1 == 42`: about the least an evaluation can do.
+pub fn bench_evaluate_simple(mut b: std.perf.Bencher) -> u64 {
+    let env = try { numbers_env()? } catch { cel.Error { .. } => return 0 }
+    run_ready("x + 1 == 42", true, env, mut b)
+}
+
+/// Three macros over a list of 1000 ints.
+pub fn bench_evaluate_macros(mut b: std.perf.Bencher) -> u64 {
+    let env = try { numbers_env()? } catch { cel.Error { .. } => return 0 }
+    run_ready("numbers.filter(n, n % 2 == 0).map(n, n * n).exists(n, n == 996004)", true, env, mut b)
+}
+
+/// An address pattern on a text of 763 bytes, compiled again each time as `matches()` does.
+pub fn bench_evaluate_matches(mut b: std.perf.Bencher) -> u64 {
+    let env = try { numbers_env()? } catch { cel.Error { .. } => return 0 }
+    run_ready("mail.matches('^[a-z.]+@[a-z]+[.]com$')", true, env, mut b)
+}
+
+/// `(a+)+$` on a text it doesn't match, where an engine that backtracks would not come back.
+pub fn bench_evaluate_backtracking_pattern(mut b: std.perf.Bencher) -> u64 {
+    let env = try { numbers_env()? } catch { cel.Error { .. } => return 0 }
+    run_ready("mail.matches('^([a-z.]+)+$')", false, env, mut b)
+}
