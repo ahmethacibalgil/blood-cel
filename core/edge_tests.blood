@@ -1,0 +1,94 @@
+/// The corners of numbers, texts, collections and logic.
+namespace cel
+
+test "infinities, NaN and the negative zero" {
+    assert wrong([
+        ("0.0 == -0.0 && !(0.0 < -0.0)", "true"), ("1.0 / -0.0 < 0.0", "true"), ("-0.0 in [0.0] && 0 == -0.0", "true"),
+        ("1.0 / 0.0 == 1.0 / 0.0", "true"), ("1.0 / 0.0 > 9223372036854775807", "true"), ("-1.0 / 0.0 < -9223372036854775808", "true"),
+        ("1.0 / 0.0 > 18446744073709551615u", "true"), ("0.0 / 0.0 != 0.0 / 0.0", "true"), ("[0.0 / 0.0] == [0.0 / 0.0]", "false"),
+        ("0.0 / 0.0 in [0.0 / 0.0]", "false"), ("0.0 / 0.0 == 1 || 0.0 / 0.0 < 1 || 0.0 / 0.0 > 1u", "false"),
+        ("1.7976931348623157e308 * 10.0 == 1.0 / 0.0", "true"), ("5e-324 > 0.0 && 5e-324 / 2.0 == 0.0", "true"),
+        ("{0.0 / 0.0: 1}", "Kind.InvalidKey"), ("[1][0.0 / 0.0]", "Kind.InvalidArgument"), ("{1: 2}[0.0 / 0.0]", "Kind.NoSuchKey"),
+    ], Env.new()) == ""
+}
+
+test "numbers at the edge of their type" {
+    assert wrong([
+        ("9223372036854775807", "9223372036854775807"), ("18446744073709551615u", "18446744073709551615u"), ("0x7fffffffffffffff + 0", "9223372036854775807"),
+        ("-0x8000000000000000", "-9223372036854775808"), ("0xffffffffffffffffu", "18446744073709551615u"),
+        ("-9223372036854775808 + 9223372036854775807", "-1"), ("-9223372036854775808 * -1", "Kind.Overflow"), ("-9223372036854775807 - 2", "Kind.Overflow"),
+        ("4611686018427387904 * 2", "Kind.Overflow"), ("4611686018427387904 * -2", "-9223372036854775808"), ("3037000500 * 3037000500", "Kind.Overflow"),
+        ("-9223372036854775808 / 1", "-9223372036854775808"), ("0 / -5", "0"), ("7 % -2", "1"), ("7u % 0u", "Kind.DivideByZero"),
+        ("int(9223372036854775807u)", "9223372036854775807"), ("int(9223372036854775808u)", "Kind.Overflow"), ("uint(-1)", "Kind.Overflow"), ("uint(0)", "0u"),
+        ("int(9.3e18)", "Kind.Overflow"), ("int(0.0 / 0.0)", "Kind.Overflow"), ("int(1.0 / 0.0)", "Kind.Overflow"), ("int(-1.9)", "-1"), ("uint(-0.5)", "Kind.Overflow"),
+        ("int('9223372036854775808')", "Kind.InvalidArgument"), ("int('')", "Kind.InvalidArgument"), ("int(' 1')", "Kind.InvalidArgument"),
+        ("9007199254740993 == 9007199254740992.0", "true"), ("9007199254740993 == 9007199254740992", "false"),
+    ], Env.new()) == ""
+}
+
+test "texts are made of code points" {
+    assert wrong([
+        ("size('')", "0"), ("size('ağaç') == 4 && size(b'ağaç') == 6", "true"), ("size('İıŞş') == 4", "true"), ("size('👍🏽') == 2 && size(bytes('👍🏽')) == 8", "true"),
+        // A letter with a separate accent is two code points and another text.
+        ("size('e\\u0301') == 2 && 'e\\u0301' != 'é'", "true"), ("'\\u011f' == 'ğ' && '\\U0001F44D' == '👍' && '\\xe9' == 'é'", "true"),
+        ("'Iğdır'.contains('ğd') && 'Iğdır'.startsWith('Iğ') && 'Iğdır'.endsWith('ır')", "true"), ("'İ' == 'i'", "false"),
+        ("'z' < 'ğ' && 'ğ' < '👍'", "true"), ("''.contains('') && ''.startsWith('') && ''.endsWith('')", "true"), ("'' + 'ş' + ''", "'ş'"),
+        ("'a\\000b'.size()", "3"), ("string(b'\\xff')", "Kind.InvalidArgument"), ("b'\\xff' == b'\\377' && size(b'\\xff') == 1", "true"),
+        ("r'\\n' == '\\\\n' && size(r'\\n') == 2", "true"), ("'''a\n'b'\"\"\"''' == 'a\\n\\'b\\'\"\"\"'", "true"), ("'\\a\\b\\f\\n\\r\\t\\v\\?\\`'.size()", "9"),
+    ], Env.new()) == ""
+}
+
+test "patterns meet texts of several bytes" {
+    assert wrong([
+        ("'ağaç'.matches('^.{4}$')", "true"), ("'👍🏽'.matches('^..$')", "true"), ("'ğ'.matches('[a-z]')", "false"), ("'ğ'.matches('(?i)Ğ')", "true"),
+        ("'ş'.matches('[şç]') && 'ş'.matches('\\\\x{15f}') && 'ş'.matches('\\\\pL')", "true"), ("''.matches('^$') && 'a'.matches('')", "true"),
+        ("'a\\nb'.matches('a.b')", "false"), ("'a\\nb'.matches('(?s)a.b')", "true"), ("'a\\n'.matches('a$')", "false"), ("'a.b'.matches('^a\\\\.b$')", "true"),
+        ("'a'.matches('[')", "Kind.InvalidArgument"), ("'a'.matches('(')", "Kind.InvalidArgument"), ("'a'.matches('a{2,1}')", "Kind.InvalidArgument"),
+        ("'a'.matches('(?=a)')", "Kind.InvalidArgument"), ("'aa'.matches('(a)\\\\1')", "Kind.InvalidArgument"), ("'a'.matches(1)", "Kind.NoSuchOverload"),
+    ], Env.new()) == ""
+}
+
+test "empty and nested collections" {
+    assert wrong([
+        ("size([]) + size({})", "0"), ("[] == [] && {} == {} && [] != [[]]", "true"), ("[] + []", "[]"), ("[] == {}", "false"),
+        ("[][0]", "Kind.IndexOutOfBounds"), ("{}['a']", "Kind.NoSuchKey"), ("{}.a", "Kind.NoSuchKey"), ("has({}.a)", "false"), ("has({'a': {}}.a.b)", "false"), ("has({}.a.b)", "Kind.NoSuchKey"),
+        ("{'a': {'b': [{'c': 7}]}}.a.b[0].c", "7"), ("{'a': {'b': 1}} == {'a': {'b': 1.0}}", "true"), ("[[1], [2]] == [[1], [2u]]", "true"), ("[1, 2] == [2, 1]", "false"),
+        ("[1][9223372036854775807]", "Kind.IndexOutOfBounds"), ("[1][-9223372036854775808]", "Kind.IndexOutOfBounds"), ("{true: 1}[true] + {'': 2}['']", "3"), ("{true: 1}[1]", "Kind.NoSuchKey"),
+        ("[].all(x, false) && ![].exists(x, true) && ![].exists_one(x, true)", "true"), ("[].map(x, 1 / 0) + [].filter(x, 1 / 0 > 0)", "[]"),
+        ("{'b': 1, 'a': 2}.map(k, k)", "['a', 'b']"), ("{'a': 1}.all(k, k == 'a')", "true"),
+    ], Env.new()) == ""
+}
+
+test "null is a value of its own" {
+    assert wrong([
+        ("null == null", "true"), ("null == 0 || null == '' || null == [] || null == false", "false"), ("null != 1", "true"), ("null in [null]", "true"), ("type(null) == null_type", "true"),
+        ("null < null", "Kind.NoSuchOverload"), ("null + null", "Kind.NoSuchOverload"), ("size(null)", "Kind.NoSuchOverload"), ("null.a", "Kind.NoSuchOverload"), ("null[0]", "Kind.NoSuchOverload"),
+        ("has({'a': null}.a) && {'a': null}.a == null", "true"), ("null || true", "true"), ("null || false", "Kind.NoSuchOverload"), ("null ? 1 : 2", "Kind.NoSuchOverload"), ("[null].all(x, x == null)", "true"),
+    ], Env.new()) == ""
+}
+
+test "wrong types always give the same error" {
+    let odd = ""
+    for source in ["1 + 'a'", "'a' - 'a'", "[1] + 1", "{} + {}", "true + true", "!1", "-'a'", "'a' && true", "1 < '1'", "1 in 1", "'a' in 'abc'", "[1]['a']", "size(1)", "1.contains('a')", "'a'.contains(1)", "1 ? 2 : 3", "1.all(x, true)", "[1].all(x, x)", "[1].filter(x, x)"] {
+        let (one, two) = (run(source), run(source))
+        if one != "Kind.NoSuchOverload" || one != two { odd.push("$source gave $one, then $two\n") }
+    }
+    assert odd == ""
+}
+
+test "what a macro does with an error" {
+    assert wrong([
+        ("[1, 0].map(x, 1 / x)", "Kind.DivideByZero"), ("[1, 0].filter(x, 1 / x > 0)", "Kind.DivideByZero"), ("[1, 0].map(x, x > 0, 1 / x)", "[1]"),
+        // Only `all` and `exists` may look past an error, as their answer can be certain without it.
+        ("[0, 1].exists_one(x, 1 / x == 1)", "Kind.DivideByZero"), ("[0, 1].exists(x, 1 / x == 2)", "Kind.DivideByZero"), ("[0, 1].all(x, 1 / x == 2)", "false"),
+        ("[1, 2].all(x, [x].exists(y, y == x))", "true"), ("[1, 2].map(x, [x].map(x, x * 10))", "[[10], [20]]"), ("[1].map(x, x) + [2].map(x, x)", "[1, 2]"),
+        ("(1 / 0).all(x, true)", "Kind.DivideByZero"), ("[1 / 0].size()", "Kind.DivideByZero"),
+    ], Env.new()) == ""
+}
+
+test "the branch that is not taken is not run" {
+    assert wrong([
+        ("true ? 'a' : nope()", "'a'"), ("false ? nope : 'b'", "'b'"), ("true ? 1 / 0 : 2", "Kind.DivideByZero"), ("false && nope || true", "true"),
+        ("true || (nope && 1)", "true"), ("false ? 1 / 0 : false ? 1 / 0 : 3", "3"), ("(true || nope) && (nope || true)", "true"), ("nope && nope", "Kind.UndeclaredReference"),
+    ], Env.new()) == ""
+}

@@ -35,13 +35,14 @@ priv fn run_in(source: str, env: Env) -> str {
 
 priv fn run(source: str) -> str { run_in(source, Env.new()) }
 
-/// Checks `(source, result)` pairs and names the first that is wrong.
+/// Checks `(source, result)` pairs and names those that are wrong.
 priv fn wrong(cases: [(str, str)], env: Env) -> str {
+    let out = ""
     for c in cases {
         let got = run_in(c.0, env)
-        if got != c.1 { return "${c.0} gave $got, not ${c.1}" }
+        if got != c.1 { out.push("${c.0} gave $got, not ${c.1}\n") }
     }
-    ""
+    out
 }
 
 /// `m` is a map, `l` a list and `s` a string.

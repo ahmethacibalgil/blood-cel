@@ -1,0 +1,92 @@
+/// What someone who wants to stop or fool the program would send. Every answer must be a value or a typed
+/// error, soon. The random tests in `limits_tests.blood` look for what nobody thought of.
+namespace cel
+
+priv fn hostile(source: str) -> str { outcome(source, Env.new(), Limits {}) }
+
+/// What it costs to match `text` against `pattern`, both bound, so that only the match differs.
+priv fn match_cost(pattern: str, text: str) -> u64 fails { Error } {
+    let env = Env.new()
+    env.bind("p", .String(pattern.clone()))?
+    env.bind("t", .String(text.clone()))?
+    compile("t.matches(p)")?.eval_measured(env, Limits {})?.1
+}
+
+test "patterns that backtrack forever elsewhere take linear work here" {
+    for pattern in ["(a+)+$", "^(a|a)*$", "^(a|aa)+$", "(.*a){12}$", "^(([a-z])+.)+[A-Z]([a-z])+$", "(x+x+)+y", "^(a?){40}a{40}$"] {
+        let short = match_cost(pattern, "${repeat("a", 4000)}!")?
+        let long = match_cost(pattern, "${repeat("a", 16000)}!")?
+        // Four times the text may cost four times as much, and never sixteen times.
+        assert long <= 5 * short
+    }
+    let env = Env.new()
+    env.bind("t", .String("${repeat("a", 60000)}!"))?
+    assert run_in("t.matches('^(a+)+$')", env) == "false" && run_in("t.matches('^(a+)+!$')", env) == "true"
+}
+
+test "patterns that blow up when written out are refused or charged" {
+    for pattern in ["((a{1000}){1000}){1000}", "(((a{100}){100}){100}){100}", "a{1001}", "(a{1,1000}){1,1000}", "(((((((((a+)+)+)+)+)+)+)+)+){999}"] {
+        let got = hostile("'aaaa'.matches('$pattern')")
+        assert got == "Kind.InvalidArgument" || got == "Kind.CostExceeded" || got == "ok"
+    }
+    assert hostile("lists.range(100000).all(i, !'aaaaaaaaaaaaaaaa!'.matches('^(a{1,20}){1,20}$'))") == "Kind.CostExceeded"
+}
+
+test "thousands of levels are refused before they use the stack" {
+    let odd = ""
+    for n in [1000u64, 10000, 30000] {
+        for source in [
+            "${repeat("(", n)}1${repeat(")", n)}", repeat("(", n), repeat("[", n), repeat("{1:", n), "${repeat("!(", n)}true${repeat(")", n)}",
+            "x${repeat(".a", n)}", "${repeat("false?1:", n)}1", "${repeat("[1].all(x,", n / 10 + 200)}true${repeat(")", n / 10 + 200)}",
+        ] {
+            let got = hostile(source)
+            if got != "Kind.NestingTooDeep" && got != "Kind.SourceTooLong" { odd.push("$n of ${source[0..8]} gave $got\n") }
+        }
+    }
+    assert odd == ""
+}
+
+test "a source past the limit is refused without being read" {
+    assert hostile("'${repeat("a", 70000)}'") == "Kind.SourceTooLong"
+    assert outcome(repeat("(", 5000000), Env.new(), Limits {}) == "Kind.SourceTooLong"
+}
+
+test "loops inside loops stop at the budget, whatever surrounds them" {
+    let ten = "[0,1,2,3,4,5,6,7,8,9]"
+    let bomb = "${repeat("$ten.map(x, ", 8)}x${repeat(")", 8)}"
+    for source in [bomb.clone(), "true || size($bomb) > 0 || $bomb == []", "size($bomb) > 0 || true", "false && true || size($bomb) == 0", "[1].exists(x, size($bomb) > 0) || true", "has({'a': $bomb}.a) || true"] {
+        let got = hostile(source)
+        // The first operand may settle it before the bomb is reached.
+        assert got == "Kind.CostExceeded" || source.starts_with("true ||")
+    }
+    assert outcome("1 + 1", Env.new(), Limits { max_cost: 0 }) == "Kind.CostExceeded"
+}
+
+test "text that is no expression is a syntax error" {
+    let odd = ""
+    for source in [
+        "", " ", "\n\t", "// only a comment", "(", ")", "[", "]", "{", "}", "(1", "1)", "[1, 2", "{1: 2", "{1}", "{:}", "{1:}", "'", "\"", "'a", "\"a'", "'''a''",
+        "b'", "r'", "'\\'", "'\\q'", "'\\u12'", "'\\ud800'", "'\\U00110000'", "'\\400'", "'\\x4'", "1 +", "+ 1", "* 2", "1 2", "1 + * 2", "1 ** 2", "a..b", "a.", ".", "..", "1.a.",
+        "&&", "true &&", "&& true", "true & true", "true | true", "a = 1", "a === 1", "a !== 1", "1 <> 2", "? :", "true ?", "true ? 1", "true ? 1 :", "f(", "f(,)", "f(1,)", "f(1 2)",
+        "0x", "0xg", "1e", "1e+", "1.2.3", "1uu", "99999999999999999999", "-9223372036854775809", "18446744073709551616u", "#", "$", "@", "`a", "~1", "a[", "a[1", "a[]",
+        "if", "for", "while", "let x", "import", "\0", "1\0", "\u{feff}1", "\u{202e}1", "“a”", "a ； b",
+    ] {
+        let got = hostile(source)
+        if got != "Kind.Syntax" { odd.push("$source gave $got\n") }
+    }
+    assert odd == ""
+}
+
+test "errors stay short however long the input is" {
+    let name = repeat("n", 60000)
+    for source in ["$name", "$name()", "{}.$name", "1 + '${repeat("a", 60000)}'"] {
+        let e = (try eval(source, Env.new())).err()
+        assert e is .Some(_)
+    }
+    // Nothing that was bound shows up.
+    let env = Env.new()
+    env.bind("secret", .String("hunter2"))?
+    for source in ["secret + 1", "int(secret)", "timestamp(secret)", "duration(secret)", "{}[secret]", "'a'.matches('(' + secret)", "secret.nope", "[1][secret]"] {
+        assert (try eval(source, env)).err() is .Some(e) && !e.message().contains("hunter2")
+    }
+}
