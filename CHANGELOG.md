@@ -2,7 +2,7 @@
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Before `1.0.0` any version may break compatibility.
 
-## [0.0.1] - 2026-12-30
+## [0.1.0] - 2026-12-30
 
 ### Added
 - `cel` (`core/`, `caps: []`): parser, evaluator, standard macros, functions and conversions, timestamps and durations, and limits on source size, nesting and cost.

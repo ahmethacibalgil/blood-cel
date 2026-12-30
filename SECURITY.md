@@ -8,4 +8,4 @@
 
 Please report them in private with "Report a vulnerability" on the [Security tab](https://github.com/ahmethacibalgil/blood-cel/security), not in a public issue. Send the expression, the bound values and the version.
 
-Only the latest version gets fixes. This is a pre-alpha kept up by one person, so there is no promised response time.
+Only the latest version gets fixes. This is an early version kept up by one person, so there is no promised response time.

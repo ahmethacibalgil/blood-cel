@@ -3,7 +3,7 @@
 **A [Common Expression Language](https://cel.dev) (CEL) engine in pure [Blood](https://github.com/anomalyco/blood), with no capabilities and bounded cost.**
 
 > [!WARNING]
-> **Pre-alpha (`v0.0.1`).** Tested with Blood `v0.0.26` on macOS arm64 and Linux arm64. It covers the core of CEL, not all of it: read [What is missing](#what-is-missing) first.
+> **Early version (`v0.1.0`).** Any version before `1.0.0` may change the API. Tested with Blood `v0.0.26` on macOS arm64 and on Linux x86_64 and arm64. It covers the core of CEL, not all of it: read [What is missing](#what-is-missing) first.
 
 CEL is the small expression language behind Kubernetes admission rules, IAM conditions and Envoy policies. An expression reads values and returns one. It can't loop forever, call out or change anything, so an application can accept expressions from its users.
 
@@ -17,10 +17,31 @@ let allowed = rule.eval_bool(env)?
 ## Install
 
 ```sh
-blood pkg add github:ahmethacibalgil/blood-cel@v0.0.1 --name cel --path core
+blood pkg add github:ahmethacibalgil/blood-cel@v0.1.0 --name cel --path core
 ```
 
 It asks for no capabilities.
+
+## Quick start
+
+`main.blood` of a project with `namespace app` and the capability `.Stdio`, for the output:
+
+```blood
+namespace app
+
+fn is_allowed(age: i64) -> bool fails { cel.Error } {
+    let env = cel.Env.new()
+    env.bind("user", cel.Value.object([("name", .String("ada")), ("age", .Int(age))])?)?
+    cel.compile("user.age >= 18 && user.name.startsWith('a')")?.eval_bool(env)?
+}
+
+pub fn main() -> u8 fails { cel.Error, std.sys.IoError } {
+    provide { std.sys.Host } { std.sys.Stdio.write_out("${is_allowed(36)?} ${is_allowed(12)?}\n")? }
+    0
+}
+```
+
+`blood run app.main` prints `true false`.
 
 ## Using it
 
@@ -154,8 +175,12 @@ Medians from `blood bench benchmarks` on an Apple M4 (`-O3`), one machine and on
 | Benchmark | Time |
 |---|---|
 | Compile an access rule of 126 bytes with four conditions | 1.0 µs |
-| Compile it and check its types | 2.1 µs |
+| Compile it and check its types | 2.4 µs |
 | Evaluate it to `true` | 0.44 µs |
+| Evaluate `x + 1 == 42` | 0.08 µs |
+| `filter`, `map` and `exists` over a list of 1000 ints | 187 µs |
+| An address pattern in `matches()` on 763 bytes | 4.4 µs |
+| `^([a-z.]+)+$` on the same text, which it doesn't match | 2.8 µs |
 | Nested macros until the default `max_cost` stops them | 9.8 ms |
 | Slow-to-compile patterns in `matches()` until `max_cost` stops them | 181 ms |
 
@@ -192,7 +217,10 @@ blood check && blood test && blood lint
 blood run conformance.main        # from the repository root
 blood run access_rules.main
 blood bench benchmarks
+sh tools/install_test.sh          # installs it from Git into an empty project
 ```
+
+`core/adversarial_tests.blood` holds what an attacker would send: patterns that make other engines backtrack forever, thousands of levels, nested loops and broken text. `core/edge_tests.blood` holds the corners of numbers, texts, collections and logic.
 
 ## Security
 
